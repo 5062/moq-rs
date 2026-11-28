@@ -548,12 +548,7 @@ impl Server {
             (session, Transport::WebTransport)
         } else if alpn_bytes == moq_transport::setup::ALPN {
             // Raw QUIC mode — create a "fake" WebTransport session with no H3 framing.
-            let request = url::Url::parse("moqt://localhost").unwrap();
-            let session = web_transport_quinn::Session::raw(
-                conn,
-                request,
-                web_transport_quinn::proto::ConnectResponse::default(),
-            );
+            let session = web_transport_quinn::Session::raw(conn);
             (session, Transport::RawQuic)
         } else {
             anyhow::bail!("unsupported ALPN: {}", alpn)
@@ -687,17 +682,19 @@ impl Client {
                 )
             }
             "moqt" => (
-                web_transport_quinn::Session::raw(
-                    connection,
-                    url.clone(),
-                    web_transport_quinn::proto::ConnectResponse::default(),
-                ),
+                web_transport_quinn::Session::raw(connection),
                 Transport::RawQuic,
             ),
             _ => unreachable!(),
         };
 
-        Ok((session.into(), connection_id_hex, transport))
+        let session = web_transport::Session::from(session);
+        let session = if transport == Transport::RawQuic {
+            session.with_raw_url(url.clone())
+        } else {
+            session
+        };
+        Ok((session, connection_id_hex, transport))
     }
 
     /// Default DNS resolution logic that filters results by address family.

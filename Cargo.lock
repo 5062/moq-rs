@@ -743,6 +743,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "generator"
+version = "0.8.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea6c6a73cd1aa4f4f00c02b109fa55d3a9d6ecc2fc4f53177b74ed6ee23b0c53"
+dependencies = [
+ "cc",
+ "libc",
+ "log",
+ "rustversion",
+ "windows-core 0.100.0",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1010,7 +1024,7 @@ dependencies = [
  "iana-time-zone-haiku",
  "js-sys",
  "wasm-bindgen",
- "windows-core",
+ "windows-core 0.52.0",
 ]
 
 [[package]]
@@ -1102,7 +1116,7 @@ dependencies = [
  "simd_cesu8",
  "thiserror 2.0.17",
  "walkdir",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -1156,6 +1170,16 @@ dependencies = [
  "futures-util",
  "once_cell",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "kio"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3033155c4fffcd86959a9ebdfbcadbed7ec4bfcc2fb545469778f791adf704eb"
+dependencies = [
+ "loom",
+ "smallvec",
 ]
 
 [[package]]
@@ -1213,6 +1237,19 @@ name = "log"
 version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "90ed8c1e510134f979dbc4f070f87d4313098b704861a105fe34231c70a3901c"
+
+[[package]]
+name = "loom"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1611ddbf89dc6ae42cfbd51fc207836140130257646eab8d6d2fb16577db2d2"
+dependencies = [
+ "cfg-if",
+ "generator",
+ "scoped-tls",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "lru-slab"
@@ -1781,8 +1818,8 @@ dependencies = [
 
 [[package]]
 name = "quinn"
-version = "0.11.11"
-source = "git+https://github.com/5062/quinn?branch=moq-trace%2Fquinn-0.11#ad3762d0f77091ff3a0783efc9f4e8d6395800f7"
+version = "0.11.12"
+source = "git+https://github.com/5062/quinn?branch=moq-trace%2Fquinn-0.11#85e0a594092f1da0c71084135bbf5e04105a32cc"
 dependencies = [
  "bytes",
  "cc",
@@ -1793,7 +1830,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.3",
  "rustls 0.23.31",
- "socket2 0.5.7",
+ "socket2 0.6.0",
  "thiserror 2.0.17",
  "tokio",
  "tracing",
@@ -1802,8 +1839,8 @@ dependencies = [
 
 [[package]]
 name = "quinn-proto"
-version = "0.11.16"
-source = "git+https://github.com/5062/quinn?branch=moq-trace%2Fquinn-0.11#ad3762d0f77091ff3a0783efc9f4e8d6395800f7"
+version = "0.11.19"
+source = "git+https://github.com/5062/quinn?branch=moq-trace%2Fquinn-0.11#85e0a594092f1da0c71084135bbf5e04105a32cc"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -1828,14 +1865,14 @@ dependencies = [
 
 [[package]]
 name = "quinn-udp"
-version = "0.5.15"
-source = "git+https://github.com/5062/quinn?branch=moq-trace%2Fquinn-0.11#ad3762d0f77091ff3a0783efc9f4e8d6395800f7"
+version = "0.5.16"
+source = "git+https://github.com/5062/quinn?branch=moq-trace%2Fquinn-0.11#85e0a594092f1da0c71084135bbf5e04105a32cc"
 dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
  "quic-trace",
- "socket2 0.5.7",
+ "socket2 0.6.0",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -2350,6 +2387,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "scoped-tls"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2581,9 +2624,9 @@ dependencies = [
 
 [[package]]
 name = "smallvec"
-version = "1.13.2"
+version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c5e1a9a646d36c3599cd173a41282daf47c44583ad367b8e6837255952e5c67"
+checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 dependencies = [
  "serde",
 ]
@@ -3101,18 +3144,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "web-streams"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15c4d5dbf19463c4b65e974303d453cc11991873c7a4a4953214f791d73303a2"
-dependencies = [
- "thiserror 2.0.17",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
 name = "web-sys"
 version = "0.3.98"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3134,8 +3165,8 @@ dependencies = [
 
 [[package]]
 name = "web-transport"
-version = "0.10.8"
-source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-v0.11.11#84f56a4ce2973b7fe6b518ef6e07d449b0b81c39"
+version = "0.12.0"
+source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-0.12#c9e330b0c033abf3529e47034d9fec957638068a"
 dependencies = [
  "bytes",
  "thiserror 2.0.17",
@@ -3147,8 +3178,8 @@ dependencies = [
 
 [[package]]
 name = "web-transport-proto"
-version = "0.6.1"
-source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-v0.11.11#84f56a4ce2973b7fe6b518ef6e07d449b0b81c39"
+version = "0.6.2"
+source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-0.12#c9e330b0c033abf3529e47034d9fec957638068a"
 dependencies = [
  "bytes",
  "http",
@@ -3160,12 +3191,13 @@ dependencies = [
 
 [[package]]
 name = "web-transport-quinn"
-version = "0.11.11"
-source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-v0.11.11#84f56a4ce2973b7fe6b518ef6e07d449b0b81c39"
+version = "0.12.1"
+source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-0.12#c9e330b0c033abf3529e47034d9fec957638068a"
 dependencies = [
  "bytes",
  "futures",
  "http",
+ "kio",
  "quinn",
  "rustls 0.23.31",
  "rustls-native-certs 0.8.1",
@@ -3179,16 +3211,16 @@ dependencies = [
 
 [[package]]
 name = "web-transport-trait"
-version = "0.3.7"
-source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-v0.11.11#84f56a4ce2973b7fe6b518ef6e07d449b0b81c39"
+version = "0.4.0"
+source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-0.12#c9e330b0c033abf3529e47034d9fec957638068a"
 dependencies = [
  "bytes",
 ]
 
 [[package]]
 name = "web-transport-wasm"
-version = "0.5.9"
-source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-v0.11.11#84f56a4ce2973b7fe6b518ef6e07d449b0b81c39"
+version = "0.6.0"
+source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-0.12#c9e330b0c033abf3529e47034d9fec957638068a"
 dependencies = [
  "bytes",
  "js-sys",
@@ -3196,8 +3228,8 @@ dependencies = [
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "web-streams",
  "web-sys",
+ "web-transport-trait",
 ]
 
 [[package]]
@@ -3281,10 +3313,69 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-core"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "803590c6856f51d15fa2e9fabe4f4703122c8737f72ef2741b4ac09d4c2192f5"
+dependencies = [
+ "windows-implement",
+ "windows-interface",
+ "windows-link 0.100.0",
+ "windows-result",
+ "windows-strings",
+]
+
+[[package]]
+name = "windows-implement"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bc1bc82e5a1b1a4d7255861b07881a0407b552f50a4d8543c0c7276fa96f6e8"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
+name = "windows-interface"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b3f7005c3b757b9b82c2f40c0e71094ff1080adddaf3e8b6ce99b545d3c48796"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-link"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
+
+[[package]]
+name = "windows-result"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44873a1ef61c85d5e2991db91fe656cfcf0731097e00dff1ac860f1cb3b752a0"
+dependencies = [
+ "windows-link 0.100.0",
+]
+
+[[package]]
+name = "windows-strings"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a70b590c684f1d2854f74999896f7c0558f1bdde62f599088599e20ea1d2f60"
+dependencies = [
+ "windows-link 0.100.0",
+]
 
 [[package]]
 name = "windows-sys"
@@ -3319,7 +3410,7 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]

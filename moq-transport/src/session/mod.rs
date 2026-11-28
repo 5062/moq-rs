@@ -701,8 +701,8 @@ impl Session {
         transport: Transport,
         config: SessionConfig,
     ) -> Result<(Session, Publisher, Subscriber), SessionError> {
-        let url = session.url().clone();
-        let url_path = url.path();
+        let url = session.url();
+        let url_path = url.map_or("/", |url| url.path());
         let path = Self::normalize_connection_path(url_path)?;
 
         let mlog = mlog_path.and_then(|p| {
@@ -721,8 +721,8 @@ impl Session {
 
         if transport == Transport::RawQuic {
             // Draft-16 §9.3.1.1: send AUTHORITY for native QUIC.
-            if let Some(host) = url.host_str() {
-                let authority = if let Some(port) = url.port() {
+            if let Some(host) = url.and_then(|url| url.host_str()) {
+                let authority = if let Some(port) = url.and_then(|url| url.port()) {
                     format!("{}:{}", host, port)
                 } else {
                     host.to_string()
@@ -734,7 +734,7 @@ impl Session {
             }
 
             // Draft-16 §9.3.1.2: send PATH (path + optional query) for native QUIC.
-            let path_and_query = match url.query() {
+            let path_and_query = match url.and_then(|url| url.query()) {
                 Some(q) => format!("{}?{}", url_path, q),
                 None => url_path.to_string(),
             };
@@ -885,7 +885,7 @@ impl Session {
 
         // For WebTransport the path arrives in the HTTP/3 CONNECT :path.
         // For raw QUIC the PATH setup parameter carries it instead.
-        let wt_url_path = session.url().path();
+        let wt_url_path = session.url().map_or("/", |url| url.path());
         let wt_path = Self::normalize_connection_path(wt_url_path)?;
 
         let client_setup_path = if wt_path.is_none() {

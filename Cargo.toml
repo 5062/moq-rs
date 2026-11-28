@@ -17,7 +17,7 @@ members = [
 resolver = "2"
 
 [workspace.dependencies]
-web-transport = "0.10.4"
+web-transport = "0.12"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # MoQ object instrumentation. Only the `trace` feature of the crates below
@@ -42,9 +42,9 @@ moq-trace = { git = "https://github.com/5062/moq-trace", branch = "main" }
 quic-trace = { git = "https://github.com/5062/moq-trace", branch = "main" }
 quinn = { git = "https://github.com/5062/quinn", branch = "moq-trace/quinn-0.11" }
 quinn-proto = { git = "https://github.com/5062/quinn", branch = "moq-trace/quinn-0.11" }
-web-transport = { git = "https://github.com/5062/web-transport", branch = "moq-trace/web-transport-quinn-v0.11.11" }
-web-transport-quinn = { git = "https://github.com/5062/web-transport", branch = "moq-trace/web-transport-quinn-v0.11.11" }
-web-transport-trait = { git = "https://github.com/5062/web-transport", branch = "moq-trace/web-transport-quinn-v0.11.11" }
+web-transport = { git = "https://github.com/5062/web-transport", branch = "moq-trace/web-transport-quinn-0.12" }
+web-transport-quinn = { git = "https://github.com/5062/web-transport", branch = "moq-trace/web-transport-quinn-0.12" }
+web-transport-trait = { git = "https://github.com/5062/web-transport", branch = "moq-trace/web-transport-quinn-0.12" }
 
 # Use debug symbols in production until things are more stable
 [profile.release]
