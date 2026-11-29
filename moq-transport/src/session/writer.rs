@@ -15,9 +15,6 @@ pub struct Writer {
     stream: web_transport::SendStream,
     buffer: bytes::BytesMut,
     /// Absolute stream offset of the next byte to write.
-    ///
-    /// Only the tracing build advances or reads it.
-    #[cfg(feature = "trace")]
     offset: u64,
 }
 
@@ -30,13 +27,11 @@ impl Writer {
     pub fn new(session_id: SessionId, stream: web_transport::SendStream) -> Self {
         // WebTransport prefixes each stream, so application byte zero sits at a
         // non-zero transport offset.
-        #[cfg(feature = "trace")]
         let offset = stream.stream_id().map_or(0, |id| id.offset());
         Self {
             session_id,
             stream,
             buffer: Default::default(),
-            #[cfg(feature = "trace")]
             offset,
         }
     }
@@ -48,36 +43,12 @@ impl Writer {
 
     /// Absolute byte offset of the next byte to be written on this stream.
     pub(crate) fn offset(&self) -> u64 {
-        #[cfg(feature = "trace")]
-        {
-            self.offset
-        }
-        #[cfg(not(feature = "trace"))]
-        {
-            0
-        }
+        self.offset
     }
 
     /// Transport stream identifier, when the transport exposes one.
     pub(crate) fn stream_id(&self) -> Option<u64> {
-        #[cfg(feature = "trace")]
-        {
-            self.stream.stream_id().map(|id| id.id())
-        }
-        #[cfg(not(feature = "trace"))]
-        {
-            None
-        }
-    }
-
-    /// Count bytes the transport accepted, as soon as it accepts them, so the
-    /// offset stays exact even when a later write in the same call fails.
-    #[cfg_attr(not(feature = "trace"), allow(unused_variables))]
-    fn advance(&mut self, amount: usize) {
-        #[cfg(feature = "trace")]
-        {
-            self.offset += amount as u64;
-        }
+        self.stream.stream_id().map(|id| id.id())
     }
 
     pub async fn encode<T: Encode>(&mut self, msg: &T) -> Result<(), SessionError> {
@@ -99,7 +70,9 @@ impl Writer {
         while !self.buffer.is_empty() {
             let written = trace::transport_call(self.stream.write_buf(&mut self.buffer)).await?;
             total_written += written;
-            self.advance(written);
+            // Counted as soon as the transport accepts them, so the offset stays
+            // exact even when a later write in the same call fails.
+            self.offset += written as u64;
             tracing::trace!(
                 "[WRITER] encode: wrote {} bytes to stream (total={}/{}, remaining={})",
                 written,
@@ -136,7 +109,7 @@ impl Writer {
                 return Err(EncodeError::More(cursor.remaining()).into());
             }
             total_written += size;
-            self.advance(size);
+            self.offset += size as u64;
             tracing::trace!(
                 "[WRITER] write: wrote {} bytes (total={}/{}, remaining={})",
                 size,

@@ -1684,7 +1684,9 @@ impl Subscriber {
                 .as_mut()
                 .ok_or(SessionError::Internal)
                 .finish_on_error(&mut object)?;
-            // Publishing the object to the subgroup wakes its subscribers.
+            // Publishing the object to the subgroup wakes its subscribers. Only a
+            // traced object hands its identity on, so an untraced one reads no clock.
+            let logical_id = object.records_phases().then_some(logical_id);
             let mut object_writer = object
                 .publish(trace::ObjectPhase::Create, || {
                     subgroup_writer.create_traced(remaining_bytes, extension_headers, logical_id)

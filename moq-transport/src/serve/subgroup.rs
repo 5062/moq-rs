@@ -320,26 +320,17 @@ impl SubgroupWriter {
     ) -> Result<SubgroupObjectWriter, ServeError> {
         // An object created outside a traced inbound stream has no inbound
         // lifecycle to pair with, so its outbound copies are not traced.
-        self.create_object(size, extension_headers, None)
+        self.create_traced(size, extension_headers, None)
     }
 
-    /// Create an object whose logical identity the receiving side chose.
+    /// Create an object whose logical identity the receiving side chose, if it
+    /// traces the object.
     ///
     /// The receiver starts its trace before it reads the object header, so it
     /// picks the identity then and hands it here. Every outbound copy reads the
     /// identity back from the object rather than deriving it again, because a
     /// second derivation from other counters can disagree with the first.
     pub(crate) fn create_traced(
-        &mut self,
-        size: usize,
-        extension_headers: Option<crate::data::ExtensionHeaders>,
-        logical_id: crate::trace::LogicalId,
-    ) -> Result<SubgroupObjectWriter, ServeError> {
-        self.create_object(size, extension_headers, Some(logical_id))
-    }
-
-    #[cfg_attr(not(feature = "trace"), allow(unused_variables))]
-    fn create_object(
         &mut self,
         size: usize,
         extension_headers: Option<crate::data::ExtensionHeaders>,
@@ -351,12 +342,10 @@ impl SubgroupWriter {
             status: ObjectStatus::NormalObject,
             size,
             extension_headers: extension_headers.unwrap_or_default(),
-            #[cfg(feature = "trace")]
             logical_id,
             // Taken just before the object is published below. The object is
             // immutable once shared, so the instant cannot be taken any later.
             // Only a traced object reads the clock.
-            #[cfg(feature = "trace")]
             ready_ns: logical_id.map(|_| crate::trace::now_ns()),
         }
         .produce();
@@ -484,12 +473,10 @@ pub struct SubgroupObject {
     // Logical identity the inbound trace recorded. An outbound copy carries the
     // same value, which is what pairs the two traces. Unset for an object that
     // no traced inbound stream created.
-    #[cfg(feature = "trace")]
     pub(crate) logical_id: Option<crate::trace::LogicalId>,
 
     // When the object became readable to subscribers, on the trace clock. An
     // outbound copy's delivery wait starts here. Set only with `logical_id`.
-    #[cfg(feature = "trace")]
     pub(crate) ready_ns: Option<u64>,
 
     // The size of the object.
@@ -503,37 +490,6 @@ pub struct SubgroupObject {
 }
 
 impl SubgroupObject {
-    /// Logical identity the inbound trace recorded for this object.
-    ///
-    /// Outbound copies carry the same value as the object they were read from,
-    /// which is what lets an outbound trace be paired with its inbound one. An
-    /// object no traced inbound stream created has none, and neither does any
-    /// object without the `trace` feature.
-    pub(crate) fn logical_id(&self) -> Option<crate::trace::LogicalId> {
-        #[cfg(feature = "trace")]
-        {
-            self.logical_id
-        }
-        #[cfg(not(feature = "trace"))]
-        {
-            None
-        }
-    }
-
-    /// When the object became readable to subscribers, on the trace clock.
-    ///
-    /// Only an object with a logical identity records the instant.
-    pub(crate) fn ready_ns(&self) -> Option<u64> {
-        #[cfg(feature = "trace")]
-        {
-            self.ready_ns
-        }
-        #[cfg(not(feature = "trace"))]
-        {
-            None
-        }
-    }
-
     pub fn produce(self) -> (SubgroupObjectWriter, SubgroupObjectReader) {
         let (writer, reader) = State::default().split();
         let info = Arc::new(self);
@@ -725,7 +681,6 @@ mod tests {
 
     /// An object carries the logical identity it was created with, so the
     /// outbound copy of one object can be paired with the inbound trace.
-    #[cfg(feature = "trace")]
     #[tokio::test]
     async fn traced_objects_carry_the_receiver_logical_identity() {
         let (mut writer, mut reader) = make_subgroups();
@@ -735,7 +690,7 @@ mod tests {
         // The identity the receiver chose is carried onto the object it
         // produced, even when it differs from the model's own object ID.
         let chosen = crate::trace::LogicalId::new(7, 5);
-        let mut traced = sg.create_traced(1, None, chosen).unwrap();
+        let mut traced = sg.create_traced(1, None, Some(chosen)).unwrap();
         traced.write(Bytes::from_static(b"x")).unwrap();
 
         // A standalone object has no inbound trace to pair with, so it carries
@@ -746,13 +701,13 @@ mod tests {
         let sub = reader.next().await.unwrap().expect("expected a subgroup");
         let mut sub = sub.clone();
         let object = sub.next().await.unwrap().unwrap();
-        assert_eq!(object.info.logical_id(), Some(chosen));
-        assert!(object.info.ready_ns().is_some());
+        assert_eq!(object.info.logical_id, Some(chosen));
+        assert!(object.info.ready_ns.is_some());
         assert_eq!(object.info.object_id, 0);
 
         let standalone = sub.next().await.unwrap().unwrap();
-        assert_eq!(standalone.info.logical_id(), None);
-        assert_eq!(standalone.info.ready_ns(), None);
+        assert_eq!(standalone.info.logical_id, None);
+        assert_eq!(standalone.info.ready_ns, None);
     }
 
     // ---------------------------------------------------------------

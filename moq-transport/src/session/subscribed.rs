@@ -780,7 +780,7 @@ impl ObjectForwarder {
             // ID is a separate counter and need not match it. An object no traced
             // inbound stream created has none, and its copy is not traced, because
             // every outbound copy must pair with exactly one inbound lifecycle.
-            let mut object = match subgroup_object_reader.logical_id() {
+            let mut object = match subgroup_object_reader.logical_id {
                 Some(logical_id) => {
                     let mut context = trace::ObjectContext::new(
                         trace::Direction::Tx,
@@ -803,7 +803,7 @@ impl ObjectForwarder {
             // The copy waited from the instant the inbound object became readable
             // until now, where its clone starts.
             let clone = match subgroup_object_reader
-                .ready_ns()
+                .ready_ns
                 .filter(|_| object.records_phases())
             {
                 Some(ready_ns) => {

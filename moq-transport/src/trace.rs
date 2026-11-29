@@ -8,9 +8,11 @@
 //! disabled, so the same calls do no work. The toolkit is always linked, which
 //! keeps this crate on the real API rather than a stand-in that could drift.
 
+// The toolkit allocates each ingested group's logical group, so it stays unique
+// even alongside other instrumented code in the process.
 pub(crate) use moq_trace::{
-    now_ns, transport_call, Direction, Handle, LogicalId, ObjectContext, ObjectIdentity,
-    ObjectOutcome, ObjectPhase, ObjectTrace, StreamSetup,
+    next_logical_group, now_ns, transport_call, Direction, Handle, LogicalId, ObjectContext,
+    ObjectIdentity, ObjectOutcome, ObjectPhase, ObjectTrace, StreamSetup,
 };
 
 /// Return the handle a session records object events through.
@@ -34,28 +36,6 @@ pub(crate) fn session_handle(session: &web_transport::Session) -> Handle {
 #[cfg(not(feature = "trace"))]
 pub(crate) fn session_handle(_session: &web_transport::Session) -> Handle {
     Handle::disabled()
-}
-
-/// Allocate a process-unique logical group for one group of ingested objects.
-///
-/// Wire fields cannot identify a logical object across the relay: the track
-/// alias is scoped to a session, so the alias an object arrives under differs
-/// from the alias it leaves under. The receiver allocates this before it reads
-/// the object header and stores it on the object, so the inbound trace and every
-/// outbound copy agree. The toolkit owns the counter, so the group stays unique
-/// even alongside other instrumented code in the process.
-///
-/// Without the `trace` feature nothing reads the identity, so this skips the
-/// shared counter on the per-object path.
-pub(crate) fn next_logical_group() -> u64 {
-    #[cfg(feature = "trace")]
-    {
-        moq_trace::next_logical_group()
-    }
-    #[cfg(not(feature = "trace"))]
-    {
-        0
-    }
 }
 
 /// How an object ended, given the session error that stopped it.
