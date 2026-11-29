@@ -224,7 +224,7 @@ async fn cancelled_finished_stream(raw: bool, unsubscribe: bool) {
         // A locally stopped receive stream no longer exposes a reset code;
         // observe the actual incoming RESET_STREAM frame in that case.
         if unsubscribe {
-            assert_eq!(stream.closed().await.unwrap(), Some(u32::from(code)));
+            assert_eq!(stream.closed().await.unwrap(), Some(code));
         }
         while observer.stats().frame_rx.reset_stream == before {
             tokio::time::sleep(Duration::from_millis(1)).await;
