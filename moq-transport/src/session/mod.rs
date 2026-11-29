@@ -665,31 +665,27 @@ impl Session {
         // Wrap mlog in Arc<Mutex<>> for sharing across tasks
         let mlog_shared = mlog.map(|m| Arc::new(Mutex::new(m)));
 
-        let publisher = Some(
-            Publisher::new(
-                outgoing.0.clone(),
-                webtransport.clone(),
-                mlog_shared.clone(),
-                request_id.clone(),
-                pending_requests.clone(),
-                session_id.clone(),
-                handle_lifetime.clone(),
-            )
-            .with_trace(trace.clone()),
-        );
-        let subscriber = Some(
-            Subscriber::new_with_fatal(
-                outgoing.0,
-                subscribe_namespace_open.0,
-                mlog_shared.clone(),
-                request_id.clone(),
-                pending_requests.clone(),
-                session_id.clone(),
-                fatal_errors.0,
-                handle_lifetime,
-            )
-            .with_trace(trace),
-        );
+        let publisher = Some(Publisher::new(
+            outgoing.0.clone(),
+            webtransport.clone(),
+            mlog_shared.clone(),
+            request_id.clone(),
+            pending_requests.clone(),
+            session_id.clone(),
+            handle_lifetime.clone(),
+        ));
+        let subscriber = Some(Subscriber::new_with_fatal(
+            outgoing.0,
+            subscribe_namespace_open.0,
+            mlog_shared.clone(),
+            request_id.clone(),
+            pending_requests.clone(),
+            session_id.clone(),
+            fatal_errors.0,
+            handle_lifetime,
+        ));
+        let publisher = publisher.map(|publisher| publisher.with_trace(trace.clone()));
+        let subscriber = subscriber.map(|subscriber| subscriber.with_trace(trace));
 
         let session = Self {
             lifetime: session_lifetime,

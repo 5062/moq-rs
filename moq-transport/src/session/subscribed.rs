@@ -850,12 +850,8 @@ impl ObjectForwarder {
             state
                 .lock_mut()
                 .ok_or(ServeError::Done)
-                .and_then(|mut state| {
-                    state.update_largest_location(
-                        subgroup_reader.group_id,
-                        subgroup_object_reader.object_id,
-                    )
-                })
+                .finish_on_error(&mut object)?
+                .update_largest_location(subgroup_reader.group_id, subgroup_object_reader.object_id)
                 .finish_on_error(&mut object)?;
 
             // Flow control can block the header write, so only the polls that
