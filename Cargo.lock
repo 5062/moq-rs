@@ -3843,7 +3843,7 @@ dependencies = [
 [[package]]
 name = "web-transport"
 version = "0.12.0"
-source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-0.12#c9e330b0c033abf3529e47034d9fec957638068a"
+source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-0.12#ec86d8b0b73f4c2d2a8681ac548f285672a964a1"
 dependencies = [
  "bytes",
  "thiserror 2.0.17",
@@ -3855,8 +3855,8 @@ dependencies = [
 
 [[package]]
 name = "web-transport-proto"
-version = "0.6.2"
-source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-0.12#c9e330b0c033abf3529e47034d9fec957638068a"
+version = "0.6.1"
+source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-0.12#ec86d8b0b73f4c2d2a8681ac548f285672a964a1"
 dependencies = [
  "bytes",
  "http",
@@ -3869,7 +3869,7 @@ dependencies = [
 [[package]]
 name = "web-transport-quinn"
 version = "0.12.1"
-source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-0.12#c9e330b0c033abf3529e47034d9fec957638068a"
+source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-0.12#ec86d8b0b73f4c2d2a8681ac548f285672a964a1"
 dependencies = [
  "bytes",
  "futures",
@@ -3889,7 +3889,7 @@ dependencies = [
 [[package]]
 name = "web-transport-trait"
 version = "0.4.0"
-source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-0.12#c9e330b0c033abf3529e47034d9fec957638068a"
+source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-0.12#ec86d8b0b73f4c2d2a8681ac548f285672a964a1"
 dependencies = [
  "bytes",
 ]
@@ -3897,7 +3897,7 @@ dependencies = [
 [[package]]
 name = "web-transport-wasm"
 version = "0.6.0"
-source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-0.12#c9e330b0c033abf3529e47034d9fec957638068a"
+source = "git+https://github.com/5062/web-transport?branch=moq-trace%2Fweb-transport-quinn-0.12#ec86d8b0b73f4c2d2a8681ac548f285672a964a1"
 dependencies = [
  "bytes",
  "js-sys",
