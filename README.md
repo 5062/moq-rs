@@ -77,36 +77,6 @@ Typical development workflow:
 
 See the [dev helper scripts](dev/README.md) for more options and workflows.
 
-### Tracing
-
-The `trace` feature records `moq_trace:*` object lifecycle events and the
-`quic_trace:*` transport events that carried them, so a capture can be reduced to
-per-object latency and packet coverage:
-
-```bash
-nix develop --command cargo build --release -p moq-relay-ietf --features trace
-```
-
-It requires Linux with the lttng-ust headers installed, which the flake's dev
-shell provides along with the C toolchain and pkg-config. The
-[moq-trace](https://github.com/5062/moq-trace) toolkit owns the event providers.
-The capture and analysis tooling lives in
-[moq-workspace](https://github.com/5062/moq-workspace); see its
-`python/README.md` for capture and the `moq-trace analyze` step.
-
-The flag is off by default. Without it the LTTng provider is not built or
-linked, and the `moq-trace` handles the relay calls are disabled no-ops. Two
-workspace `[patch]` entries still apply to every build, traced or not:
-
-- `moq-trace` resolves from the toolkit's git repository, pinned by
-  `Cargo.lock`. Cargo fetches it even when no feature enables it. To build
-  against a local toolkit checkout instead, pass
-  `--config 'patch.crates-io.moq-trace.path="../moq-trace/crates/moq-trace"'`.
-  That rewrites `Cargo.lock` to the local path, so restore it before committing.
-- Quinn and web-transport resolve from the instrumented forks. Their hooks are
-  always compiled and emit only when `moq-trace/lttng` is enabled, which the
-  `trace` feature does, so the forks replace upstream in every build.
-
 ## Usage
 
 For detailed usage information, see the README in each crate directory:

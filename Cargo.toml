@@ -24,19 +24,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # turns on the LTTng provider; without it nothing links it.
 moq-trace = { version = "0.1", default-features = false }
 
-# A patch applies to every build, so the default build uses the forks too. They
-# are drop-in replacements: their hooks are always compiled and emit only when
-# moq-trace/lttng is on, which only the `trace` feature enables. The toolkit is
-# not on crates.io yet, so its MoQ facade and the transport facade the Quinn
-# fork requires resolve from its git repository; drop those lines once the
-# toolkit ships a release. To build against a local toolkit checkout instead,
-# override it with
-# `--config 'patch.crates-io.moq-trace.path="../moq-trace/crates/moq-trace"'`.
-# That rewrites Cargo.lock to the local path, so restore it before committing.
-#
-# Quinn and web-transport come from the toolkit's forks: upstream Quinn has no
-# hook for packet, STREAM frame, or socket events, and only the fork exposes the
-# connection and stream identity the transport provider records.
+# The toolkit is not on crates.io yet, and only the Quinn and web-transport
+# forks emit the transport events and identities the trace records.
 [patch.crates-io]
 moq-trace = { git = "https://github.com/5062/moq-trace", branch = "main" }
 quic-trace = { git = "https://github.com/5062/moq-trace", branch = "main" }
