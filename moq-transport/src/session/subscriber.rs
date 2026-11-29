@@ -10,6 +10,7 @@ use std::{
 };
 
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     coding::{Decode, KeyValuePairs, TrackName, TrackNamespace, TrackNamespacePrefix},
@@ -23,9 +24,10 @@ use crate::trace::{self, FinishOnError as _};
 use crate::watch::Queue;
 
 use super::{
-    OpenSubscribeNamespace, PendingRequest, PendingRequests, PublishReceived, PublishReceivedRecv,
-    PublishedNamespace, PublishedNamespaceRecv, Reader, RequestId, RequestIdAllocation, Session,
-    SessionConfig, SessionError, SessionId, Subscribe, SubscribeNamespace, SubscribeRecv,
+    inclusive_end, validate_fetch_params, Fetch, FetchRecv, OpenSubscribeNamespace, PendingRequest,
+    PendingRequests, PendingResponse, PublishReceived, PublishReceivedRecv, PublishedNamespace,
+    PublishedNamespaceRecv, Reader, RequestId, RequestIdAllocation, Session, SessionConfig,
+    SessionError, SessionId, Subscribe, SubscribeNamespace, SubscribeRecv,
 };
 
 // Default timeout for waiting for subscribe aliases to become available via SUBSCRIBE_OK (1 second)
@@ -45,6 +47,9 @@ pub struct Subscriber {
 
     /// Outbound TRACK_STATUS requests awaiting a shared REQUEST_OK / REQUEST_ERROR response.
     track_statuses: Arc<Mutex<HashSet<u64>>>,
+
+    /// Active outbound FETCH requests, keyed by request ID.
+    fetches: Arc<Mutex<HashMap<u64, FetchRecv>>>,
 
     /// Unified map of Track Alias → owning subscription (draft-16 §10.1).
     ///
@@ -99,6 +104,11 @@ pub struct Subscriber {
 
     /// Object instrumentation handle, shared with the session's publisher half.
     trace: trace::Handle,
+
+    /// Fatal data-plane errors discovered by lazy application readers.
+    fatal_errors: Queue<SessionError>,
+
+    session_lifetime: CancellationToken,
 }
 
 /// RAII guard that rolls back a SUBSCRIBE_NAMESPACE prefix reservation on failure.
@@ -229,6 +239,7 @@ impl SubscriberNameRegistry {
 }
 
 impl Subscriber {
+    #[cfg(test)]
     pub(super) fn new(
         outgoing: Queue<Message>,
         subscribe_namespace_open: Queue<OpenSubscribeNamespace>,
@@ -236,13 +247,36 @@ impl Subscriber {
         request_id: RequestId,
         pending_requests: PendingRequests,
         session_id: SessionId,
-        trace: trace::Handle,
+    ) -> Self {
+        Self::new_with_fatal(
+            outgoing,
+            subscribe_namespace_open,
+            mlog,
+            request_id,
+            pending_requests,
+            session_id,
+            Queue::default(),
+            CancellationToken::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_with_fatal(
+        outgoing: Queue<Message>,
+        subscribe_namespace_open: Queue<OpenSubscribeNamespace>,
+        mlog: Option<Arc<Mutex<mlog::MlogWriter>>>,
+        request_id: RequestId,
+        pending_requests: PendingRequests,
+        session_id: SessionId,
+        fatal_errors: Queue<SessionError>,
+        session_lifetime: CancellationToken,
     ) -> Self {
         Self {
             published_namespaces: Default::default(),
             published_namespace_queue: Default::default(),
             subscribes: Default::default(),
             track_statuses: Default::default(),
+            fetches: Default::default(),
             track_alias_map: Default::default(),
             track_alias_notify: Arc::new(Notify::new()),
             publishes_received: Default::default(),
@@ -255,8 +289,19 @@ impl Subscriber {
             pending_requests,
             mlog,
             session_id,
-            trace,
+            trace: trace::Handle::disabled(),
+            fatal_errors,
+            session_lifetime,
         }
+    }
+
+    pub(super) fn with_trace(mut self, trace: trace::Handle) -> Self {
+        self.trace = trace;
+        self
+    }
+
+    pub(super) fn report_fatal(&self, error: SessionError) {
+        let _ = self.fatal_errors.clone().push(error);
     }
 
     /// Correlation id of the session this subscriber belongs to.
@@ -342,6 +387,36 @@ impl Subscriber {
         // TODO(itzmanish): When SessionId becomes mandatory in the next breaking API, make
         // `connect` accept it and remove `connect_with_session_id`.
         Self::connect_with_session_id(session, SessionId::generate(), transport).await
+    }
+
+    /// Connect while presenting authorization tokens in CLIENT_SETUP.
+    pub async fn connect_with_tokens(
+        session: web_transport::Session,
+        transport: super::Transport,
+        tokens: Vec<crate::setup::AuthorizationToken>,
+    ) -> Result<(Session, Self), SessionError> {
+        let (session, _, subscriber) =
+            Session::connect_with_tokens(session, None, transport, tokens).await?;
+        Ok((session, subscriber))
+    }
+
+    /// Connect with a peer-observed correlation ID while presenting authorization tokens.
+    pub async fn connect_with_session_id_and_tokens(
+        session: web_transport::Session,
+        session_id: SessionId,
+        transport: super::Transport,
+        tokens: Vec<crate::setup::AuthorizationToken>,
+    ) -> Result<(Session, Self), SessionError> {
+        let (session, _, subscriber) = Session::connect_with_config_and_session_id_and_tokens(
+            session,
+            session_id,
+            None,
+            transport,
+            SessionConfig::default(),
+            tokens,
+        )
+        .await?;
+        Ok((session, subscriber))
     }
 
     /// Create a configured subscriber session using a generated local correlation ID.
@@ -571,6 +646,17 @@ impl Subscriber {
         &mut self,
         track: serve::TrackWriter,
     ) -> Result<Subscribe, ServeError> {
+        self.subscribe_open_with_params(track, KeyValuePairs::default())
+            .await
+    }
+
+    /// Subscribe to a track with explicit message parameters and wait until the
+    /// publisher acknowledges it.
+    pub async fn subscribe_open_with_params(
+        &mut self,
+        track: serve::TrackWriter,
+        params: KeyValuePairs,
+    ) -> Result<Subscribe, ServeError> {
         let request_id = self
             .get_next_request_id()
             .map_err(|e| ServeError::internal_ctx(format!("request ID limit: {}", e)))?;
@@ -606,7 +692,19 @@ impl Subscriber {
             )));
         }
 
-        let (mut send, recv) = Subscribe::new(self.clone(), request_id, track);
+        let (mut send, recv) =
+            match Subscribe::new_with_params(self.clone(), request_id, track, params) {
+                Ok(handles) => handles,
+                Err(err) => {
+                    let _ = self.pending_requests.remove(request_id);
+                    if let Ok(mut names) = self.subscriber_names.lock() {
+                        names.remove_by_request_id(request_id);
+                    }
+                    return Err(ServeError::internal_ctx(format!(
+                        "invalid SUBSCRIBE parameters: {err}"
+                    )));
+                }
+            };
         match self.subscribes.lock() {
             Ok(mut subscribes) => {
                 subscribes.insert(request_id, recv);
@@ -622,6 +720,88 @@ impl Subscriber {
         send.send_request();
         send.ok().await?;
         Ok(send)
+    }
+
+    pub fn fetch(
+        &mut self,
+        standalone: message::StandaloneFetch,
+        params: KeyValuePairs,
+    ) -> Result<Fetch, ServeError> {
+        if standalone.start_location != standalone.end_location
+            && standalone.start_location > inclusive_end(standalone.end_location)
+        {
+            return Err(ServeError::Size);
+        }
+        let request = message::Fetch {
+            id: 0,
+            fetch_type: message::FetchType::Standalone,
+            standalone_fetch: Some(standalone),
+            joining_fetch: None,
+            params,
+        };
+        let range = request
+            .standalone_fetch
+            .as_ref()
+            .map(|fetch| (fetch.start_location, fetch.end_location));
+        self.fetch_request(request, range)
+    }
+
+    pub(super) fn fetch_joining_id(
+        &mut self,
+        joining_request_id: u64,
+        start: super::JoiningStart,
+        range: (crate::coding::Location, crate::coding::Location),
+        params: KeyValuePairs,
+    ) -> Result<Fetch, ServeError> {
+        let (fetch_type, joining_start) = match start {
+            super::JoiningStart::Relative(start) => (message::FetchType::RelativeJoining, start),
+            super::JoiningStart::Absolute(start) => (message::FetchType::AbsoluteJoining, start),
+        };
+        crate::coding::VarInt::try_from(joining_request_id).map_err(|_| ServeError::Size)?;
+        crate::coding::VarInt::try_from(joining_start).map_err(|_| ServeError::Size)?;
+        self.fetch_request(
+            message::Fetch {
+                id: 0,
+                fetch_type,
+                standalone_fetch: None,
+                joining_fetch: Some(message::JoiningFetch {
+                    joining_request_id,
+                    joining_start,
+                }),
+                params,
+            },
+            Some(range),
+        )
+    }
+
+    fn fetch_request(
+        &mut self,
+        mut request: message::Fetch,
+        range: Option<(crate::coding::Location, crate::coding::Location)>,
+    ) -> Result<Fetch, ServeError> {
+        validate_fetch_params(&request.params).map_err(|_| ServeError::Size)?;
+        let id = self.get_next_request_id().map_err(ServeError::from)?;
+        self.pending_requests
+            .insert(id, PendingRequest::Fetch)
+            .map_err(ServeError::from)?;
+        request.id = id;
+        let mut fetches = match self.fetches.lock() {
+            Ok(fetches) => fetches,
+            Err(_) => {
+                let _ = self.pending_requests.remove(id);
+                return Err(SessionError::Internal.into());
+            }
+        };
+        let (fetch, recv) = Fetch::new(
+            self.clone(),
+            request.clone(),
+            range,
+            self.session_lifetime.clone(),
+        );
+        fetches.insert(id, recv);
+        drop(fetches);
+        self.send_message(request);
+        Ok(fetch)
     }
 
     /// Send a message to the publisher via the control stream.
@@ -656,18 +836,46 @@ impl Subscriber {
             // Draft-16 shared responses (REQUEST_OK / REQUEST_ERROR).
             message::Publisher::RequestOk(msg) => self.recv_request_ok(msg)?,
             message::Publisher::RequestError(msg) => self.recv_request_error(msg)?,
-            // FETCH_OK is part of draft-16, but FETCH is not implemented here yet.
-            message::Publisher::FetchOk(msg) => {
-                tracing::debug!(
-                    target: "moq_transport::control",
-                    session_id = %self.session_id,
-                    request_id = msg.id,
-                    "received FETCH_OK for unsupported FETCH — ignoring"
-                );
-            }
+            message::Publisher::FetchOk(msg) => self.recv_fetch_ok(msg)?,
         }
 
         Ok(())
+    }
+
+    fn recv_fetch_ok(&mut self, msg: &message::FetchOk) -> Result<(), SessionError> {
+        message::validate_message_parameter_types(&msg.params)?;
+        let request = self
+            .pending_requests
+            .complete(msg.id, PendingResponse::FetchOk)?;
+        if request != Some(PendingRequest::Fetch) {
+            if self
+                .fetches
+                .lock()
+                .map_err(|_| SessionError::Internal)?
+                .contains_key(&msg.id)
+            {
+                return Err(SessionError::ProtocolViolation(
+                    "received duplicate FETCH_OK".to_string(),
+                ));
+            }
+            return Ok(());
+        }
+        if let Some(fetch) = self
+            .fetches
+            .lock()
+            .map_err(|_| SessionError::Internal)?
+            .get_mut(&msg.id)
+        {
+            fetch.recv_ok(msg)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_fetch(&mut self, id: u64) {
+        if let Ok(mut fetches) = self.fetches.lock() {
+            fetches.remove(&id);
+        }
+        let _ = self.pending_requests.remove(id);
     }
 
     /// Handle reception of an inbound PUBLISH_NAMESPACE from the publisher.
@@ -740,7 +948,8 @@ impl Subscriber {
             self.track_alias_notify.notify_waiters();
 
             // Notify the subscribe of the successful subscription.
-            subscribe.ok(msg.track_alias)?;
+            let largest_location = msg.params.largest_object()?;
+            subscribe.ok(msg.track_alias, largest_location)?;
         }
 
         Ok(())
@@ -990,11 +1199,18 @@ impl Subscriber {
 
     /// Handle REQUEST_ERROR from the publisher (draft-16 §9.8).
     ///
-    /// Routes to an active SUBSCRIBE by request id, otherwise logs and ignores.
+    /// Routes to an active FETCH or SUBSCRIBE by request id, otherwise logs and ignores.
     pub(super) fn recv_request_error(
         &mut self,
         msg: &message::RequestError,
     ) -> Result<(), SessionError> {
+        let mut fetches = self.fetches.lock().map_err(|_| SessionError::Internal)?;
+        if let Some(fetch) = fetches.get_mut(&msg.id) {
+            fetch.recv_error(msg)?;
+            return Ok(());
+        }
+        drop(fetches);
+
         // Route to a matching SUBSCRIBE if present.
         if let Some(subscribe) = self.remove_subscribe(msg.id) {
             self.log_request_error_parsed("subscribe", msg);
@@ -1039,6 +1255,18 @@ impl Subscriber {
         Ok(())
     }
 
+    pub(super) fn recv_late_fetch_error(
+        &mut self,
+        msg: &message::RequestError,
+    ) -> Result<bool, SessionError> {
+        let mut fetches = self.fetches.lock().map_err(|_| SessionError::Internal)?;
+        let Some(fetch) = fetches.get_mut(&msg.id) else {
+            return Ok(false);
+        };
+        fetch.recv_error(msg)?;
+        Ok(true)
+    }
+
     pub(super) fn recv_request_timeout(
         &mut self,
         id: u64,
@@ -1048,6 +1276,18 @@ impl Subscriber {
             PendingRequest::Subscribe => {
                 if let Some(subscribe) = self.remove_subscribe(id) {
                     subscribe.error(ServeError::internal_ctx("SUBSCRIBE response timed out"))?;
+                }
+            }
+            PendingRequest::Fetch => {
+                let fetch = self
+                    .fetches
+                    .lock()
+                    .map_err(|_| SessionError::Internal)?
+                    .remove(&id);
+                if let Some(mut fetch) = fetch {
+                    if fetch.recv_timeout(ServeError::internal_ctx("FETCH response timed out"))? {
+                        self.send_message(message::FetchCancel { id });
+                    }
                 }
             }
             PendingRequest::PublishNamespace | PendingRequest::Publish => {
@@ -1147,7 +1387,19 @@ impl Subscriber {
             stream_header.header_type
         );
 
-        // No fetch support yet
+        if stream_header.header_type.is_fetch() {
+            let fetch = stream_header.fetch_header.ok_or(SessionError::Internal)?;
+            let mut fetches = self.fetches.lock().map_err(|_| SessionError::Internal)?;
+            let recv = fetches.get_mut(&fetch.request_id).ok_or_else(|| {
+                SessionError::Serve(ServeError::not_found_ctx(format!(
+                    "fetch request {} not found",
+                    fetch.request_id
+                )))
+            })?;
+            recv.recv_stream(reader)?;
+            return Ok(());
+        }
+
         if !stream_header.header_type.is_subgroup() {
             return Err(SessionError::unimplemented("non-SUBGROUP stream types"));
         }
@@ -1433,10 +1685,11 @@ impl Subscriber {
                 .ok_or(SessionError::Internal)
                 .finish_on_error(&mut object)?;
             // Publishing the object to the subgroup wakes its subscribers.
-            let mut object_writer = object.publish(trace::ObjectPhase::Create, || {
-                subgroup_writer.create_traced(remaining_bytes, extension_headers, logical_id)
-            })
-            .finish_on_error(&mut object)?;
+            let mut object_writer = object
+                .publish(trace::ObjectPhase::Create, || {
+                    subgroup_writer.create_traced(remaining_bytes, extension_headers, logical_id)
+                })
+                .finish_on_error(&mut object)?;
 
             while remaining_bytes > 0 {
                 // Only the polls that hand over bytes count; waiting for them does not.
@@ -1457,19 +1710,21 @@ impl Subscriber {
                 remaining_bytes -= chunk.len();
 
                 // Writing a chunk wakes readers streaming the object.
-                object.publish(trace::ObjectPhase::FrameCommit, || {
-                    object_writer.write(chunk)
-                })
-                .finish_on_error(&mut object)?;
+                object
+                    .publish(trace::ObjectPhase::FrameCommit, || {
+                        object_writer.write(chunk)
+                    })
+                    .finish_on_error(&mut object)?;
             }
 
             // An object reader sees the end of the object only when its writer
             // drops, so completion is commit work and gets a final phase.
-            object.publish(trace::ObjectPhase::FrameCommit, || {
-                drop(object_writer);
-                Ok::<_, std::convert::Infallible>(())
-            })
-            .unwrap_or_else(|never| match never {});
+            object
+                .publish(trace::ObjectPhase::FrameCommit, || {
+                    drop(object_writer);
+                    Ok::<_, std::convert::Infallible>(())
+                })
+                .unwrap_or_else(|never| match never {});
 
             object.finish(trace::ObjectOutcome::Success);
             object_count += 1;
@@ -1656,7 +1911,6 @@ mod tests {
             request_id,
             PendingRequests::default(),
             SessionId::generate(),
-            crate::trace::Handle::disabled(),
         )
     }
 
@@ -1669,6 +1923,478 @@ mod tests {
             params: Default::default(),
             track_extensions: Default::default(),
         }
+    }
+
+    fn standalone_fetch(track: &str) -> message::StandaloneFetch {
+        message::StandaloneFetch {
+            track_namespace: TrackNamespace::from_utf8_path("test"),
+            track_name: TrackName::from(track),
+            start_location: crate::coding::Location::new(0, 0),
+            end_location: crate::coding::Location::new(1, 0),
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_fetch_preserves_request_and_allocates_fresh_ids() {
+        let mut subscriber = subscriber();
+        let mut outgoing = subscriber.outgoing.clone();
+        let mut params = KeyValuePairs::default();
+        params.set_intvalue(2, 7);
+
+        let first = subscriber
+            .fetch(standalone_fetch("video"), params.clone())
+            .unwrap();
+        let second = subscriber
+            .fetch(standalone_fetch("video"), params.clone())
+            .unwrap();
+
+        let Message::Fetch(first_request) = outgoing.pop().await.unwrap() else {
+            panic!("expected first FETCH");
+        };
+        let Message::Fetch(second_request) = outgoing.pop().await.unwrap() else {
+            panic!("expected second FETCH");
+        };
+        assert_eq!(
+            first_request.standalone_fetch,
+            Some(standalone_fetch("video"))
+        );
+        assert_eq!(first_request.params, params);
+        assert_eq!(first_request.id, first.request.id);
+        assert_eq!(second_request.id, second.request.id);
+        assert_ne!(first_request.id, second_request.id);
+    }
+
+    #[tokio::test]
+    async fn parameterized_subscribe_can_issue_both_joining_fetch_types() {
+        let mut subscriber = subscriber();
+        let mut observer = subscriber.clone();
+        let mut outgoing = subscriber.outgoing.clone();
+        let (writer, _reader) =
+            Track::new(TrackNamespace::from_utf8_path("test"), "video").produce();
+        let mut subscribe_params = KeyValuePairs::default();
+        subscribe_params
+            .set_subscription_filter(&message::SubscriptionFilter::largest_object())
+            .unwrap();
+
+        let subscribe = subscriber.subscribe_open_with_params(writer, subscribe_params.clone());
+        futures::pin_mut!(subscribe);
+        assert!(matches!(futures::poll!(&mut subscribe), Poll::Pending));
+        let Message::Subscribe(request) = outgoing.pop().await.unwrap() else {
+            panic!("expected SUBSCRIBE");
+        };
+        assert_eq!(request.params, subscribe_params);
+        let mut ok_params = KeyValuePairs::default();
+        ok_params
+            .set_largest_object(crate::coding::Location::new(7, 11))
+            .unwrap();
+        observer
+            .recv_subscribe_ok(&message::SubscribeOk {
+                id: request.id,
+                track_alias: 10,
+                params: ok_params,
+                track_extensions: Default::default(),
+            })
+            .unwrap();
+        let subscribe = match futures::poll!(&mut subscribe) {
+            Poll::Ready(Ok(subscribe)) => subscribe,
+            Poll::Ready(Err(err)) => panic!("SUBSCRIBE failed: {err}"),
+            Poll::Pending => panic!("SUBSCRIBE remained pending"),
+        };
+
+        let mut fetch_params = KeyValuePairs::default();
+        fetch_params.set_subscriber_priority(7);
+        let relative = subscribe
+            .fetch_joining(
+                super::super::JoiningStart::Relative(2),
+                fetch_params.clone(),
+            )
+            .unwrap();
+        let absolute = subscribe
+            .fetch_joining(
+                super::super::JoiningStart::Absolute(3),
+                fetch_params.clone(),
+            )
+            .unwrap();
+
+        let Message::Fetch(relative_request) = outgoing.pop().await.unwrap() else {
+            panic!("expected Relative Joining FETCH");
+        };
+        assert_eq!(
+            relative_request.fetch_type,
+            message::FetchType::RelativeJoining
+        );
+        assert_eq!(
+            relative_request.joining_fetch,
+            Some(message::JoiningFetch {
+                joining_request_id: request.id,
+                joining_start: 2,
+            })
+        );
+        assert_eq!(relative_request.params, fetch_params);
+        assert_eq!(relative_request.id, relative.request.id);
+
+        let Message::Fetch(absolute_request) = outgoing.pop().await.unwrap() else {
+            panic!("expected Absolute Joining FETCH");
+        };
+        assert_eq!(
+            absolute_request.fetch_type,
+            message::FetchType::AbsoluteJoining
+        );
+        assert_eq!(
+            absolute_request.joining_fetch,
+            Some(message::JoiningFetch {
+                joining_request_id: request.id,
+                joining_start: 3,
+            })
+        );
+        assert_eq!(absolute_request.params, fetch_params);
+        assert_eq!(absolute_request.id, absolute.request.id);
+        assert_ne!(relative_request.id, absolute_request.id);
+    }
+
+    #[tokio::test]
+    async fn invalid_parameterized_subscribe_rolls_back_reserved_state() {
+        let mut subscriber = subscriber();
+        let observer = subscriber.clone();
+        let outgoing = subscriber.outgoing.clone();
+        let (writer, _reader) =
+            Track::new(TrackNamespace::from_utf8_path("test"), "video").produce();
+        let mut params = KeyValuePairs::default();
+        params.set_intvalue(message::parameter_type::SUBSCRIBER_PRIORITY, 256);
+
+        assert!(subscriber
+            .subscribe_open_with_params(writer, params)
+            .await
+            .is_err());
+        assert!(observer.subscribes.lock().unwrap().is_empty());
+        assert!(observer.subscriber_names.lock().unwrap().by_name.is_empty());
+        assert!(observer.pending_requests.remove(0).unwrap().is_none());
+        assert!(outgoing.close().is_empty());
+    }
+
+    #[test]
+    fn invalid_fetch_parameters_are_rejected_before_reserving_state() {
+        let mut subscriber = subscriber();
+        let outgoing = subscriber.outgoing.clone();
+        let mut invalid_priority = KeyValuePairs::default();
+        invalid_priority.set_intvalue(message::parameter_type::SUBSCRIBER_PRIORITY, 256);
+        let mut invalid_order = KeyValuePairs::default();
+        invalid_order.set_intvalue(message::parameter_type::GROUP_ORDER, 0);
+
+        for params in [invalid_priority, invalid_order] {
+            assert!(matches!(
+                subscriber.fetch(standalone_fetch("video"), params),
+                Err(ServeError::Size)
+            ));
+        }
+        assert!(subscriber.fetches.lock().unwrap().is_empty());
+        assert!(subscriber.pending_requests.remove(0).unwrap().is_none());
+        assert!(outgoing.close().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_exhaustion_sends_requests_blocked_once_without_state() {
+        let mut subscriber = Subscriber::new(
+            Queue::default(),
+            Queue::default(),
+            None,
+            RequestId::new(0, 2, 100, 0),
+            PendingRequests::default(),
+            SessionId::generate(),
+        );
+        let mut outgoing = subscriber.outgoing.clone();
+
+        let fetch = subscriber
+            .fetch(standalone_fetch("video"), KeyValuePairs::default())
+            .unwrap();
+        let Some(Message::Fetch(request)) = outgoing.pop().await else {
+            panic!("expected FETCH");
+        };
+        drop(fetch);
+        assert!(matches!(
+            outgoing.pop().await,
+            Some(Message::FetchCancel(_))
+        ));
+
+        assert!(subscriber
+            .fetch(standalone_fetch("audio"), KeyValuePairs::default())
+            .is_err());
+        assert!(subscriber
+            .fetch(standalone_fetch("captions"), KeyValuePairs::default())
+            .is_err());
+
+        let Some(Message::RequestsBlocked(blocked)) = outgoing.pop().await else {
+            panic!("expected REQUESTS_BLOCKED");
+        };
+        assert_eq!(blocked.max_request_id, 2);
+        assert!(subscriber.fetches.lock().unwrap().is_empty());
+        assert_eq!(
+            subscriber.pending_requests.remove(request.id).unwrap(),
+            None
+        );
+        assert!(outgoing.close().is_empty());
+    }
+
+    #[test]
+    fn outbound_fetch_accepts_empty_equal_location_range() {
+        let mut subscriber = subscriber();
+        let mut request = standalone_fetch("video");
+        request.start_location = crate::coding::Location::new(3, 7);
+        request.end_location = request.start_location;
+
+        assert!(subscriber.fetch(request, KeyValuePairs::default()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn dropping_fetch_sends_one_cancel_and_removes_state() {
+        let mut subscriber = subscriber();
+        let mut outgoing = subscriber.outgoing.clone();
+        let mut fetch = subscriber
+            .fetch(standalone_fetch("video"), KeyValuePairs::default())
+            .unwrap();
+        let Message::Fetch(request) = outgoing.pop().await.unwrap() else {
+            panic!("expected FETCH");
+        };
+        fetch.request.id = 98;
+
+        drop(fetch);
+
+        let Message::FetchCancel(cancel) = outgoing.pop().await.unwrap() else {
+            panic!("expected FETCH_CANCEL");
+        };
+        assert_eq!(cancel.id, request.id);
+        assert!(subscriber.fetches.lock().unwrap().is_empty());
+        assert!(outgoing.close().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_ok_is_correlated_and_duplicates_are_rejected() {
+        let mut subscriber = subscriber();
+        let mut outgoing = subscriber.outgoing.clone();
+        let fetch = subscriber
+            .fetch(standalone_fetch("video"), KeyValuePairs::default())
+            .unwrap();
+        let Message::Fetch(request) = outgoing.pop().await.unwrap() else {
+            panic!("expected FETCH");
+        };
+        let response = message::FetchOk {
+            id: request.id,
+            end_of_track: true,
+            end_location: crate::coding::Location::new(1, 0),
+            params: Default::default(),
+            track_extensions: Default::default(),
+        };
+
+        subscriber.recv_fetch_ok(&response).unwrap();
+
+        assert_eq!(fetch.ok().await.unwrap(), response);
+        assert!(matches!(
+            subscriber.recv_fetch_ok(&response),
+            Err(SessionError::ProtocolViolation(_))
+        ));
+    }
+
+    #[test]
+    fn fetch_ok_rejects_unknown_message_parameter() {
+        let mut subscriber = subscriber();
+        let fetch = subscriber
+            .fetch(standalone_fetch("video"), KeyValuePairs::default())
+            .unwrap();
+        let mut params = KeyValuePairs::default();
+        params.set_intvalue(0x40, 1);
+
+        let err = subscriber
+            .recv_fetch_ok(&message::FetchOk {
+                id: fetch.request.id,
+                end_of_track: true,
+                end_location: crate::coding::Location::new(1, 0),
+                params,
+                track_extensions: Default::default(),
+            })
+            .unwrap_err();
+
+        assert_eq!(err.code(), 0x3);
+    }
+
+    #[test]
+    fn fetch_ok_ignores_known_inapplicable_message_parameters() {
+        use crate::message::parameter_type;
+
+        let mut subscriber = subscriber();
+        let fetch = subscriber
+            .fetch(standalone_fetch("video"), KeyValuePairs::default())
+            .unwrap();
+        let mut params = KeyValuePairs::default();
+        params.set_intvalue(parameter_type::DELIVERY_TIMEOUT, 1);
+        params.set_bytesvalue(parameter_type::AUTHORIZATION_TOKEN, Vec::new());
+        params.set_intvalue(parameter_type::EXPIRES, 1);
+        params.set_bytesvalue(parameter_type::LARGEST_OBJECT, Vec::new());
+        params.set_intvalue(parameter_type::FORWARD, 2);
+        params.set_intvalue(parameter_type::SUBSCRIBER_PRIORITY, 256);
+        params.set_bytesvalue(parameter_type::SUBSCRIPTION_FILTER, Vec::new());
+        params.set_intvalue(parameter_type::GROUP_ORDER, 0);
+        params.set_intvalue(parameter_type::NEW_GROUP_REQUEST, 1);
+
+        assert!(subscriber
+            .recv_fetch_ok(&message::FetchOk {
+                id: fetch.request.id,
+                end_of_track: true,
+                end_location: crate::coding::Location::new(1, 0),
+                params,
+                track_extensions: Default::default(),
+            })
+            .is_ok());
+    }
+
+    #[test]
+    fn fetch_ok_before_requested_start_is_rejected() {
+        let mut subscriber = subscriber();
+        let mut request = standalone_fetch("video");
+        request.start_location = crate::coding::Location::new(0, 5);
+        request.end_location = crate::coding::Location::new(0, 0);
+        let fetch = subscriber.fetch(request, KeyValuePairs::default()).unwrap();
+
+        assert!(matches!(
+            subscriber.recv_fetch_ok(&message::FetchOk {
+                id: fetch.request.id,
+                end_of_track: false,
+                end_location: crate::coding::Location::new(0, 4),
+                params: Default::default(),
+                track_extensions: Default::default(),
+            }),
+            Err(SessionError::ProtocolViolation(_))
+        ));
+    }
+
+    #[test]
+    fn fetch_ok_whole_group_end_includes_requested_start() {
+        let mut subscriber = subscriber();
+        let mut request = standalone_fetch("video");
+        request.start_location = crate::coding::Location::new(0, 5);
+        request.end_location = crate::coding::Location::new(0, 0);
+        let fetch = subscriber.fetch(request, KeyValuePairs::default()).unwrap();
+
+        assert!(subscriber
+            .recv_fetch_ok(&message::FetchOk {
+                id: fetch.request.id,
+                end_of_track: false,
+                end_location: crate::coding::Location::new(0, 0),
+                params: Default::default(),
+                track_extensions: Default::default(),
+            })
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn request_error_preserves_details_and_suppresses_cancel() {
+        let mut subscriber = subscriber();
+        let mut outgoing = subscriber.outgoing.clone();
+        let fetch = subscriber
+            .fetch(standalone_fetch("missing"), KeyValuePairs::default())
+            .unwrap();
+        let Message::Fetch(request) = outgoing.pop().await.unwrap() else {
+            panic!("expected FETCH");
+        };
+        let expected =
+            message::RequestError::new(request.id, RequestErrorCode::DoesNotExist, 42, "not here");
+        subscriber
+            .pending_requests
+            .complete(request.id, PendingResponse::RequestError)
+            .unwrap();
+
+        subscriber.recv_request_error(&expected).unwrap();
+
+        assert_eq!(fetch.request_error(), Some(expected));
+        assert!(fetch.ok().await.is_err());
+        drop(fetch);
+        assert!(outgoing.close().is_empty());
+    }
+
+    #[tokio::test]
+    async fn active_fetch_rejects_cross_terminal_and_duplicate_errors() {
+        let mut subscriber = subscriber();
+        let mut outgoing = subscriber.outgoing.clone();
+        let ok_fetch = subscriber
+            .fetch(standalone_fetch("ok"), KeyValuePairs::default())
+            .unwrap();
+        let Message::Fetch(ok_request) = outgoing.pop().await.unwrap() else {
+            panic!("expected FETCH");
+        };
+        subscriber
+            .recv_fetch_ok(&message::FetchOk {
+                id: ok_request.id,
+                end_of_track: false,
+                end_location: crate::coding::Location::new(1, 0),
+                params: Default::default(),
+                track_extensions: Default::default(),
+            })
+            .unwrap();
+        assert!(matches!(
+            subscriber.recv_late_fetch_error(&message::RequestError::new(
+                ok_request.id,
+                RequestErrorCode::InternalError,
+                0,
+                "late",
+            )),
+            Err(SessionError::ProtocolViolation(_))
+        ));
+        let error_fetch = subscriber
+            .fetch(standalone_fetch("error"), KeyValuePairs::default())
+            .unwrap();
+        let Message::Fetch(error_request) = outgoing.pop().await.unwrap() else {
+            panic!("expected FETCH");
+        };
+        subscriber
+            .pending_requests
+            .complete(error_request.id, PendingResponse::RequestError)
+            .unwrap();
+        let error = message::RequestError::new(
+            error_request.id,
+            RequestErrorCode::DoesNotExist,
+            0,
+            "missing",
+        );
+        subscriber.recv_request_error(&error).unwrap();
+        assert!(matches!(
+            subscriber.recv_late_fetch_error(&error),
+            Err(SessionError::ProtocolViolation(_))
+        ));
+        assert!(matches!(
+            subscriber.recv_fetch_ok(&message::FetchOk {
+                id: error_request.id,
+                end_of_track: false,
+                end_location: crate::coding::Location::new(1, 0),
+                params: Default::default(),
+                track_extensions: Default::default(),
+            }),
+            Err(SessionError::ProtocolViolation(_))
+        ));
+        drop(ok_fetch);
+        drop(error_fetch);
+    }
+
+    #[tokio::test]
+    async fn timed_out_fetch_sends_one_cancel() {
+        let mut subscriber = subscriber();
+        let mut outgoing = subscriber.outgoing.clone();
+        let fetch = subscriber
+            .fetch(standalone_fetch("slow"), KeyValuePairs::default())
+            .unwrap();
+        let Message::Fetch(request) = outgoing.pop().await.unwrap() else {
+            panic!("expected FETCH");
+        };
+
+        subscriber
+            .recv_request_timeout(request.id, PendingRequest::Fetch)
+            .unwrap();
+
+        let Message::FetchCancel(cancel) = outgoing.pop().await.unwrap() else {
+            panic!("expected FETCH_CANCEL");
+        };
+        assert_eq!(cancel.id, request.id);
+        assert!(fetch.ok().await.is_err());
+        drop(fetch);
+        assert!(outgoing.close().is_empty());
     }
 
     #[tokio::test]

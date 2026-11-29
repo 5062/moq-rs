@@ -439,7 +439,6 @@ mod tests {
             request_id,
             PendingRequests::default(),
             SessionId::generate(),
-            crate::trace::Handle::disabled(),
         )
     }
 

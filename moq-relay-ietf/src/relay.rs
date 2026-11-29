@@ -10,6 +10,7 @@ use moq_native_ietf::quic::{self, Endpoint};
 use moq_transport::session::SessionConfig;
 use url::Url;
 
+use crate::auth::{decode_setup_tokens, ScopeAuthorizer, SessionAuth, SESSION_ERROR_UNAUTHORIZED};
 use crate::upstream_namespaces::{UpstreamNamespaces, UpstreamNamespacesRunner};
 use crate::{
     metrics::GaugeGuard, ConnectionMeta, ConnectionTagger, Consumer, Coordinator, Locals, Producer,
@@ -89,6 +90,151 @@ impl RelayConfig {
     }
 }
 
+/// Why a session was refused at setup.
+///
+/// Carries the QUIC application close code and a fixed reason phrase. The
+/// phrase is deliberately coarse: the peer learns that it was refused, not why
+/// validation failed.
+struct SessionRejection {
+    code: u32,
+    reason: &'static str,
+}
+
+/// Authorize an accepted session against its scope's policy.
+///
+/// Returns the session's token authorization state, or `None` for internal
+/// relay peers and scopes without a policy. Token decoding errors refuse every
+/// session; policy lookup and authorization failures refuse public sessions.
+async fn authorize_session(
+    authorizer: &ScopeAuthorizer,
+    context: &SessionContext,
+    session: &moq_transport::session::Session,
+) -> Result<Option<SessionAuth>, SessionRejection> {
+    // Decode before resolving the scope's policy. Draft-16 §9.2.2.1 makes
+    // rejecting a malformed Token structure, or an alias directive in
+    // CLIENT_SETUP, an unconditional obligation on the receiver -- it is not
+    // predicated on the receiver requiring authorization. Doing this after the
+    // policy lookup would skip both MUSTs for every scope that has no policy,
+    // which is the default.
+    let tokens = match decode_setup_tokens(session.setup_params()) {
+        Ok(tokens) => tokens,
+        Err(err) => {
+            // A wire-format violation, so the close code comes from the draft
+            // rather than being UNAUTHORIZED.
+            tracing::debug!(
+                scope = context.scope(),
+                error = %err,
+                "invalid AUTHORIZATION TOKEN parameter in CLIENT_SETUP"
+            );
+            metrics::counter!(
+                "moq_relay_auth_denied_total",
+                "phase" => "setup",
+                "operation" => "client_setup",
+                "reason" => err.metric_label(),
+            )
+            .increment(1);
+            return Err(SessionRejection {
+                code: err.session_error_code(),
+                reason: err.reason_phrase(),
+            });
+        }
+    };
+
+    // Embedders must tag only authenticated relay peers as Internal: these
+    // sessions bypass token authorization at setup and on later requests.
+    if context.interface == SessionInterface::Internal {
+        return Ok(None);
+    }
+
+    let hook = match authorizer.resolve(context.scope()).await {
+        Ok(Some(hook)) => hook,
+        // The scope did not opt in to token authorization.
+        Ok(None) => return Ok(None),
+        Err(err) => {
+            // We could not learn whether this scope requires a token, so we
+            // must not assume it does not.
+            tracing::error!(
+                scope = context.scope(),
+                error = %err,
+                "could not determine the scope's authorization policy"
+            );
+            metrics::counter!("moq_relay_auth_errors_total", "stage" => "scope_config")
+                .increment(1);
+            return Err(SessionRejection {
+                code: SESSION_ERROR_UNAUTHORIZED,
+                reason: "authorization unavailable",
+            });
+        }
+    };
+
+    let decision = hook.on_setup(context, &tokens).await.map_err(|err| {
+        tracing::error!(
+            scope = context.scope(),
+            error = %err,
+            "authorization hook failed during setup"
+        );
+        metrics::counter!("moq_relay_auth_errors_total", "stage" => "setup").increment(1);
+        SessionRejection {
+            code: SESSION_ERROR_UNAUTHORIZED,
+            reason: "authorization unavailable",
+        }
+    })?;
+
+    match decision.into_principal() {
+        Ok(principal) => {
+            tracing::debug!(
+                scope = context.scope(),
+                subject = principal.subject(),
+                "session authorized"
+            );
+            Ok(Some(SessionAuth::new(hook, principal)))
+        }
+        Err(reason) => {
+            tracing::debug!(
+                scope = context.scope(),
+                reason = %reason,
+                "session authorization denied"
+            );
+            metrics::counter!(
+                "moq_relay_auth_denied_total",
+                "phase" => "setup",
+                "operation" => "client_setup",
+                "reason" => reason.label(),
+            )
+            .increment(1);
+            Err(SessionRejection {
+                code: SESSION_ERROR_UNAUTHORIZED,
+                reason: "unauthorized",
+            })
+        }
+    }
+}
+
+/// The scope identity used for this session's coordinator calls and media
+/// lookups.
+///
+/// An unscoped session and one whose `scope_id` is empty are the same thing,
+/// and are normalized to `None` here so that they stay the same thing
+/// everywhere downstream. [`Locals`] already collapses the two into one media
+/// bucket (it keys unscoped sessions under `""`), but [`ScopeAuthorizer`]
+/// caches by `Option<String>`, where `None` and `Some("")` are distinct keys.
+/// Left unnormalized, a coordinator that returned an empty `scope_id` could
+/// have its authorization policy looked up under one key while its media
+/// landed in the other's bucket — an unauthenticated session sharing tracks
+/// with an enforced one.
+///
+/// Not reachable through the in-tree coordinators, whose `scope_id` comes from
+/// a connection path that [`Session::normalize_connection_path`] never yields
+/// empty. It is reachable through a custom [`Coordinator`], which is reason
+/// enough to close it here rather than rely on every implementation not to.
+///
+/// [`Session::normalize_connection_path`]: moq_transport::session::Session::normalize_connection_path
+fn normalize_scope_id(scope_info: Option<&crate::ScopeInfo>) -> Option<String> {
+    scope_info
+        .map(|info| info.scope_id.clone())
+        .filter(|scope_id| !scope_id.is_empty())
+}
+
 /// MoQ Relay server.
 pub struct Relay {
     config: RelayConfig,
@@ -96,6 +242,10 @@ pub struct Relay {
     remotes: RemoteManager,
     upstream_namespaces: UpstreamNamespaces,
     upstream_namespaces_runner: UpstreamNamespacesRunner,
+
+    /// Per-scope authorization policy, resolved from the coordinator and
+    /// cached. Shared by every connection task.
+    authorizer: Arc<ScopeAuthorizer>,
 }
 
 impl Relay {
@@ -161,12 +311,15 @@ impl Relay {
         let (upstream_namespaces, upstream_namespaces_runner) =
             UpstreamNamespaces::new(locals.clone(), remotes.clone(), config.coordinator.clone());
 
+        let authorizer = Arc::new(ScopeAuthorizer::new(config.coordinator.clone()));
+
         Ok(Self {
             config,
             locals,
             remotes,
             upstream_namespaces,
             upstream_namespaces_runner,
+            authorizer,
         })
     }
 
@@ -178,6 +331,7 @@ impl Relay {
             remotes,
             upstream_namespaces,
             upstream_namespaces_runner,
+            authorizer,
         } = self;
 
         let RelayConfig {
@@ -244,8 +398,43 @@ impl Relay {
                 // Multi-scope forwarding (routing different incoming scopes to different
                 // upstream paths) would require per-scope forward connections.
                 let forward_scope = session.connection_path().map(|s| s.to_string());
-                let forward_context =
-                    SessionContext::internal(forward_scope, Some(RelayInfo::new(url.clone())));
+                // The forward link is bidirectional: the upstream can publish
+                // and subscribe back into this scope over it. Token
+                // authorization is not applied — the relay has no credential
+                // of its own to present, and the upstream is operator-chosen —
+                // so if the scope does require tokens, say so loudly rather
+                // than leaving an unauthenticated path into it undocumented at
+                // runtime.
+                match coordinator.get_scope_config(forward_scope.as_deref()).await {
+                    Ok(config) if config.auth.is_some() => {
+                        tracing::warn!(
+                            url = %url,
+                            scope = forward_scope.as_deref(),
+                            "--announce targets a scope that requires token authorization, but \
+                             the forward link is not authorized: the upstream relay can publish \
+                             and subscribe in this scope without presenting a token. Ensure the \
+                             announce target is trusted and reachable only over a trusted path."
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        // Not fatal — the link is operator-configured either
+                        // way — but the warning above is the only signal that
+                        // this path exists, so its absence must not be silent.
+                        tracing::warn!(
+                            url = %url,
+                            scope = forward_scope.as_deref(),
+                            error = %err,
+                            "could not determine whether the --announce target's scope requires \
+                             token authorization; the forward link is unauthorized regardless"
+                        );
+                    }
+                }
+
+                let forward_context = SessionContext::internal(
+                    forward_scope,
+                    Some(RelayInfo::new(url.clone())),
+                );
 
                 let forward_coordinator = coordinator.clone();
                 let session = Session {
@@ -256,6 +445,8 @@ impl Relay {
                         remote_manager.clone(),
                         upstream_namespaces.clone(),
                         forward_context.clone(),
+                        // Operator-configured peer; see the warning above.
+                        None,
                     )),
                     consumer: Some(Consumer::new(
                         subscriber,
@@ -264,6 +455,7 @@ impl Relay {
                         remote_manager.clone(),
                         None,
                         forward_context.clone(),
+                        None,
                     )),
                     // Forward connections are always full read-write relay peers,
                     // so no reject loops needed.
@@ -346,6 +538,7 @@ impl Relay {
                         let coordinator = coordinator.clone();
                         let upstream_namespaces = upstream_namespaces.clone();
                         let connection_tagger = connection_tagger.clone();
+                        let authorizer = authorizer.clone();
 
                         // Spawn a new task to handle the connection
                         tasks.push(async move {
@@ -419,7 +612,7 @@ impl Relay {
                             // connection is treated as a public client. For connections
                             // classified internal, the peer relay identity is derived from
                             // the inbound socket address (see RelayInfo::from_socket_addr).
-                            let scope = scope_info.as_ref().map(|info| info.scope_id.clone());
+                            let scope = normalize_scope_id(scope_info.as_ref());
                             let context = match connection_tagger.as_ref() {
                                 Some(tagger) => {
                                     let meta = ConnectionMeta::new(
@@ -487,6 +680,35 @@ impl Relay {
                                 );
                             }
 
+                            // Authorize the session, if this scope requires it.
+                            //
+                            // resolve_scope() established *which* scope this
+                            // connection belongs to and its coarse permissions;
+                            // this establishes *who* the peer is, from the
+                            // AUTHORIZATION TOKEN in CLIENT_SETUP. It runs
+                            // before either session half is built so that an
+                            // unauthorized peer never gets one.
+                            let session_auth = match authorize_session(
+                                &authorizer,
+                                &context,
+                                &moq_session,
+                            ).await {
+                                Ok(auth) => auth,
+                                Err(rejection) => {
+                                    tracing::info!(
+                                        connection_path = moq_session.connection_path(),
+                                        scope = context.scope(),
+                                        code = rejection.code,
+                                        reason = rejection.reason,
+                                        "session authorization failed, closing"
+                                    );
+                                    raw_conn.close(rejection.code, rejection.reason);
+                                    metrics::counter!("moq_relay_connection_errors_total", "stage" => "auth_setup").increment(1);
+                                    metrics::counter!("moq_relay_connections_closed_total").increment(1);
+                                    return Ok(());
+                                }
+                            };
+
                             // Gate Producer/Consumer creation on permissions.
                             // Note the intentional inversion:
                             // - Producer serves SUBSCRIBEs → gated on can_subscribe
@@ -496,13 +718,13 @@ impl Relay {
                             // to the Session's reject fields so unauthorized messages get
                             // an explicit error response instead of being silently ignored.
                             let (producer, reject_subscribes) = if can_subscribe {
-                                (publisher.map(|publisher| Producer::new_with_upstream_namespaces(publisher, locals.clone(), remotes.clone(), upstream_namespaces, context.clone())), None)
+                                (publisher.map(|publisher| Producer::new_with_upstream_namespaces(publisher, locals.clone(), remotes.clone(), upstream_namespaces, context.clone(), session_auth.clone())), None)
                             } else {
                                 (None, publisher)
                             };
 
                             let (consumer, reject_publishes) = if can_publish {
-                                (subscriber.map(|subscriber| Consumer::new(subscriber, locals, coordinator, remotes.clone(), forward, context.clone())), None)
+                                (subscriber.map(|subscriber| Consumer::new(subscriber, locals, coordinator, remotes.clone(), forward, context.clone(), session_auth)), None)
                             } else {
                                 (None, subscriber)
                             };
@@ -544,5 +766,245 @@ impl Relay {
 
         remotes.shutdown().await;
         run_result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use async_trait::async_trait;
+    use moq_transport::coding::{
+        Encode, KeyValuePairs, TrackName, TrackNamespace, TrackNamespacePrefix,
+    };
+    use moq_transport::setup;
+    use p256::pkcs8::EncodePublicKey;
+
+    use crate::auth::{authorize, AuthzOperation};
+    use crate::test::test_endpoint;
+    use crate::{
+        AuthPublicKey, CoordinatorContext, CoordinatorResult, NamespaceOrigin,
+        NamespaceRegistration, ScopeAuthConfig, ScopeConfig, ScopeInfo, ScopePermissions,
+    };
+
+    struct PolicyCoordinator;
+
+    #[async_trait]
+    impl Coordinator for PolicyCoordinator {
+        async fn register_namespace(
+            &self,
+            _scope: Option<&str>,
+            _namespace: &TrackNamespace,
+            _context: &CoordinatorContext,
+        ) -> CoordinatorResult<NamespaceRegistration> {
+            panic!("setup authorization must not register namespaces");
+        }
+
+        async fn unregister_namespace(
+            &self,
+            _scope: Option<&str>,
+            _namespace: &TrackNamespace,
+        ) -> CoordinatorResult<()> {
+            panic!("setup authorization must not unregister namespaces");
+        }
+
+        async fn lookup(
+            &self,
+            _scope: Option<&str>,
+            _namespace: &TrackNamespace,
+        ) -> CoordinatorResult<(NamespaceOrigin, Option<quic::Client>)> {
+            panic!("authorization must not look up namespaces");
+        }
+
+        async fn get_scope_config(&self, scope: Option<&str>) -> CoordinatorResult<ScopeConfig> {
+            assert_eq!(scope, Some("tenant"));
+            let key = p256::ecdsa::SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+            let pem = p256::ecdsa::VerifyingKey::from(&key)
+                .to_public_key_pem(Default::default())
+                .unwrap();
+            Ok(ScopeConfig {
+                auth: Some(ScopeAuthConfig::new(vec![AuthPublicKey::es256(pem)])),
+                ..Default::default()
+            })
+        }
+    }
+
+    async fn authorize_setup(
+        authorizer: &ScopeAuthorizer,
+        context: &SessionContext,
+        params: KeyValuePairs,
+    ) -> Result<Option<SessionAuth>, SessionRejection> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut endpoint = test_endpoint();
+            let (client, server) = tokio::join!(
+                endpoint.client.connect(&endpoint.url, Some(endpoint.addr)),
+                endpoint.server.accept(),
+            );
+            let (client, _, _) = client.unwrap();
+            let (server, info) = server.unwrap();
+            let send_setup = async {
+                let (mut send, recv) = client.open_bi().await.unwrap();
+                let mut encoded = Vec::new();
+                setup::Client { params }.encode(&mut encoded).unwrap();
+                let mut remaining = encoded.as_slice();
+                while !remaining.is_empty() {
+                    let written = send.write(remaining).await.unwrap();
+                    assert_ne!(written, 0);
+                    remaining = &remaining[written..];
+                }
+                (send, recv)
+            };
+            let (_control, parts) = tokio::join!(
+                send_setup,
+                moq_transport::session::Session::accept(server, None, info.transport),
+            );
+            let (session, _publisher, _subscriber) = parts.unwrap();
+            authorize_session(authorizer, context, &session).await
+        })
+        .await
+        .expect("setup authorization deadlocked")
+    }
+
+    #[tokio::test]
+    async fn internal_session_without_token_on_enforced_scope_is_admitted_and_authorizes_requests()
+    {
+        let authorizer = ScopeAuthorizer::new(Arc::new(PolicyCoordinator));
+        let context = SessionContext::internal(Some("tenant".to_string()), None);
+        let auth = authorize_setup(&authorizer, &context, KeyValuePairs::default())
+            .await
+            .unwrap_or_else(|rejection| {
+                panic!(
+                    "internal relay session must be admitted without a token: code {:#x}, {}",
+                    rejection.code, rejection.reason,
+                )
+            });
+        let namespace = TrackNamespace::from_utf8_path("sports/football");
+        let track = TrackName::from("video");
+        let prefix = TrackNamespacePrefix::from_utf8_path("sports");
+
+        for operation in [
+            AuthzOperation::Subscribe {
+                namespace: &namespace,
+                track: &track,
+            },
+            AuthzOperation::Fetch {
+                namespace: &namespace,
+                track: &track,
+            },
+            AuthzOperation::PublishNamespace {
+                namespace: &namespace,
+            },
+            AuthzOperation::SubscribeNamespace { prefix: &prefix },
+            AuthzOperation::Publish {
+                namespace: &namespace,
+                track: &track,
+            },
+            AuthzOperation::TrackStatus {
+                namespace: &namespace,
+                track: &track,
+            },
+        ] {
+            let label = operation.label();
+            authorize(auth.as_ref(), &context, operation, Some(1))
+                .await
+                .unwrap_or_else(|reason| {
+                    panic!("internal relay {label} must be authorized: {reason}")
+                });
+        }
+    }
+
+    #[tokio::test]
+    async fn public_session_without_token_on_enforced_scope_is_denied() {
+        let authorizer = ScopeAuthorizer::new(Arc::new(PolicyCoordinator));
+        let context = SessionContext::public(Some("tenant".to_string()));
+        let rejection = match authorize_setup(&authorizer, &context, KeyValuePairs::default()).await
+        {
+            Ok(_) => panic!("public session must present a token on an enforced scope"),
+            Err(rejection) => rejection,
+        };
+        assert_eq!(rejection.code, SESSION_ERROR_UNAUTHORIZED);
+        assert_eq!(rejection.reason, "unauthorized");
+    }
+
+    #[tokio::test]
+    async fn malformed_setup_tokens_are_rejected_on_both_interfaces() {
+        let authorizer = ScopeAuthorizer::new(Arc::new(PolicyCoordinator));
+        for context in [
+            SessionContext::internal(Some("tenant".to_string()), None),
+            SessionContext::public(Some("tenant".to_string())),
+        ] {
+            // Draft-16 section 9.2.2.1 requires distinct close codes for a
+            // malformed structure and a forbidden alias directive in setup.
+            for (value, code, reason) in [
+                (vec![0x3], 0x6, "malformed authorization token"),
+                (vec![0x2], 0x3, "token alias not permitted in setup"),
+            ] {
+                let mut params = KeyValuePairs::default();
+                params.set_bytesvalue(setup::ParameterType::AuthorizationToken.into(), value);
+                let rejection = match authorize_setup(&authorizer, &context, params).await {
+                    Ok(_) => panic!(
+                        "invalid Token structure must reject {} setup",
+                        context.interface
+                    ),
+                    Err(rejection) => rejection,
+                };
+                assert_eq!(rejection.code, code);
+                assert_eq!(rejection.reason, reason);
+            }
+        }
+    }
+
+    fn scope_info(scope_id: &str) -> ScopeInfo {
+        ScopeInfo {
+            scope_id: scope_id.to_string(),
+            permissions: ScopePermissions::ReadWrite,
+        }
+    }
+
+    #[test]
+    fn a_named_scope_is_preserved() {
+        assert_eq!(
+            normalize_scope_id(Some(&scope_info("tenant"))),
+            Some("tenant".to_string())
+        );
+        // Including shapes that merely look empty.
+        assert_eq!(
+            normalize_scope_id(Some(&scope_info("/"))),
+            Some("/".to_string())
+        );
+        assert_eq!(
+            normalize_scope_id(Some(&scope_info(" "))),
+            Some(" ".to_string())
+        );
+    }
+
+    #[test]
+    fn an_unscoped_session_stays_unscoped() {
+        assert_eq!(normalize_scope_id(None), None);
+    }
+
+    /// The case this exists for: `Some("")` and `None` must not be distinct
+    /// keys, or a scope's authorization policy and its media could be looked
+    /// up under different ones.
+    #[test]
+    fn an_empty_scope_id_is_normalized_to_unscoped() {
+        assert_eq!(normalize_scope_id(Some(&scope_info(""))), None);
+        assert_eq!(
+            normalize_scope_id(Some(&scope_info(""))),
+            normalize_scope_id(None),
+            "an empty scope id and no scope must agree"
+        );
+    }
+
+    /// `Locals` keys unscoped media under `""`, so normalizing to `None` here
+    /// is what keeps the authorization key and the media key in agreement.
+    #[test]
+    fn normalization_agrees_with_the_locals_bucket() {
+        let normalized = normalize_scope_id(Some(&scope_info("")));
+        assert_eq!(normalized.as_deref().unwrap_or(""), "");
+        assert_eq!(
+            normalize_scope_id(None).as_deref().unwrap_or(""),
+            normalized.as_deref().unwrap_or(""),
+        );
     }
 }

@@ -9,7 +9,7 @@ authors = ["moq-rs contributors"]
 repository = "https://github.com/cloudflare/moq-rs"
 license = "MIT OR Apache-2.0"
 
-version = "0.16.2"
+version = "0.16.5"
 edition = "2021"
 
 keywords = ["quic", "http3", "webtransport", "media", "live"]
@@ -21,7 +21,8 @@ categories = ["multimedia", "network-programming", "web-programming"]
 [dependencies]
 bytes = "1"
 thiserror = "1"
-tokio = { version = "1", features = ["macros", "io-util", "sync"] }
+tokio = { version = "1", features = ["macros", "io-util", "sync", "rt"] }
+tokio-util = "0.7"
 tracing = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 moq-trace = { workspace = true }
@@ -42,3 +43,6 @@ trace = ["moq-trace/lttng"]
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
+rcgen = "0.13"
+url = "2"
+rustls = { version = "0.23", features = ["aws_lc_rs"] }

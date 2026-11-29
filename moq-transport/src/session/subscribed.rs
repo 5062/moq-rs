@@ -17,9 +17,21 @@ use crate::trace::{self, FinishOnError as _};
 use crate::watch::State;
 use crate::{data, message, serve};
 
-use super::{DeliveryFilter, Publisher, SessionError, SessionId, SubscribeInfo, Writer};
+use super::{
+    DeliveryFilter, JoiningAssociation, JoiningAssociationEntry, Publisher, SessionError,
+    SessionId, SubscribeInfo, Writer,
+};
 
 // This file defines Publisher handling of inbound Subscriptions
+
+const MAX_CONCURRENT_SUBGROUPS: usize = 128;
+// FIN waiters use a separate budget so a short subgroup releases its writing
+// slot without waiting an RTT. Allow eight active-set-sized bursts in flight.
+const MAX_PENDING_SUBGROUP_ACKS: usize = 1024;
+
+#[cfg(test)]
+#[path = "subgroup_lifecycle.rs"]
+mod subgroup_lifecycle;
 
 #[derive(Debug)]
 struct ObjectForwarderState {
@@ -64,6 +76,7 @@ pub struct Subscribed {
     pub info: SubscribeInfo,
 
     forwarder: ObjectForwarder,
+    joining: JoiningAssociation,
 
     /// Tracks if SubscribeOk has been sent yet or not. Used to send
     /// PUBLISH_DONE vs REQUEST_ERROR on drop.
@@ -161,7 +174,7 @@ impl ObjectForwarder {
     }
 }
 
-/// A subgroup data stream that is reset unless it is explicitly finished.
+/// A subgroup data stream that is reset unless its FIN is acknowledged.
 ///
 /// Draft-16 §10.4.3: a FIN means "every object in this subgroup was delivered".
 /// Any earlier termination MUST be a `RESET_STREAM`, and the listed causes
@@ -174,11 +187,11 @@ impl ObjectForwarder {
 /// happened to stop. If that is mid-object the receiver has already been
 /// promised a payload length it will never get, and treats the truncated
 /// subgroup as a malformed track. This wrapper inverts that default: the stream
-/// is reset on drop unless [`SubgroupStream::finish`] ran, so the safe outcome
-/// is the automatic one.
+/// is reset on drop until FIN acknowledgement, so cancellation also discards
+/// buffered payload after a local [`SubgroupStream::finish`].
 struct SubgroupStream {
     writer: Writer,
-    /// Set once the stream has been explicitly finished or reset, after which
+    /// Set once the stream has been acknowledged or reset, after which
     /// `Drop` must not touch it again.
     terminated: bool,
 }
@@ -195,8 +208,17 @@ impl SubgroupStream {
         if self.terminated {
             return Ok(());
         }
-        self.terminated = true;
         self.writer.finish()
+    }
+
+    async fn acknowledged(&mut self) -> Result<(), SessionError> {
+        // FIN only queues the end of the stream. STOP_SENDING does not discard
+        // Quinn's buffered data, so retain the handle until ACK or cancellation.
+        if let Some(code) = self.writer.closed().await? {
+            self.writer.reset(code);
+        }
+        self.terminated = true;
+        Ok(())
     }
 
     fn reset(&mut self, code: DataStreamResetCode) {
@@ -355,6 +377,14 @@ impl SubgroupOutput {
         }
     }
 
+    async fn acknowledged(&mut self) -> Result<(), SessionError> {
+        match &mut self.sink {
+            SubgroupSink::Stream(stream) => stream.acknowledged().await,
+            #[cfg(test)]
+            SubgroupSink::Buffer { .. } => Ok(()),
+        }
+    }
+
     #[cfg(test)]
     fn into_parts(self) -> (bytes::BytesMut, Option<SubgroupTermination>) {
         match self.sink {
@@ -372,31 +402,42 @@ impl Subscribed {
         publisher: Publisher,
         msg: message::Subscribe,
         mlog: Option<Arc<Mutex<mlog::MlogWriter>>>,
-    ) -> Result<(Self, ObjectForwarderRecv), SessionError> {
+    ) -> Result<(Self, ObjectForwarderRecv, JoiningAssociationEntry), SessionError> {
         let info = SubscribeInfo::new_from_subscribe(&msg)?;
+        let joining = JoiningAssociationEntry::pending_subscriber(
+            info.track_namespace.clone(),
+            info.track_name.clone(),
+            info.filter.as_ref().map(|filter| filter.filter_type),
+        );
         let track_alias = info.id;
         let (forwarder, recv) = ObjectForwarder::new(publisher, track_alias, mlog);
         let send = Self {
             info,
             forwarder,
+            joining: joining.association(),
             ok: false,
         };
 
-        Ok((send, recv))
+        Ok((send, recv, joining))
     }
 
     pub async fn serve(mut self, track: serve::TrackReader) -> Result<(), SessionError> {
         let res = self.serve_inner(track).await;
-        if let Err(err) = &res {
-            self.close(err.clone().into())?;
-        }
+        let close = match &res {
+            Err(err) => self.forwarder.close(err.clone().into()),
+            Ok(()) => Ok(()),
+        };
+        let complete = self.forwarder.publisher.complete_subscribe(self.info.id);
 
+        close?;
+        complete?;
         res
     }
 
     async fn serve_inner(&mut self, track: serve::TrackReader) -> Result<(), SessionError> {
         // Update largest location before sending SubscribeOk
         let largest_location = track.largest_location();
+        self.joining.establish_subscriber(largest_location)?;
         self.forwarder.set_largest_location(largest_location)?;
 
         // Send SubscribeOk using send_message_and_wait to ensure it is sent at least to the QUIC stack before
@@ -457,7 +498,7 @@ impl Drop for Subscribed {
                 id: self.info.id,
                 status_code: Self::publish_done_code(&err),
                 stream_count,
-                reason: ReasonPhrase(err.to_string()),
+                reason: ReasonPhrase::new(err.to_string()),
             });
         } else {
             // Draft-16 §9.8: subscription rejection uses REQUEST_ERROR, not the
@@ -468,7 +509,7 @@ impl Drop for Subscribed {
                     id: self.info.id,
                     error_code: Self::request_error_code(&err),
                     retry_interval: 0,
-                    reason: ReasonPhrase(err.to_string()),
+                    reason: ReasonPhrase::new(err.to_string()),
                 },
             );
             self.forwarder.publisher.drop_subscribe(self.info.id);
@@ -518,11 +559,23 @@ impl ObjectForwarder {
         delivery_filter: DeliveryFilter,
     ) -> Result<(), SessionError> {
         let mut tasks = FuturesUnordered::new();
+        let mut acknowledgements = FuturesUnordered::new();
         let mut done: Option<Result<(), ServeError>> = None;
 
         loop {
             tokio::select! {
-                res = subgroups.next(), if done.is_none() => match res {
+                biased;
+                res = self.closed(), if done.is_none() || !tasks.is_empty() || !acknowledgements.is_empty() => {
+                    // Both sets own reset guards, including streams with FIN queued.
+                    return res.map_err(SessionError::from);
+                },
+                // Reap ready waiters before checking the ACK budget on handoff.
+                res = acknowledgements.next(), if !acknowledgements.is_empty() => {
+                    if let Some(Err(err)) = res {
+                        tracing::debug!(error = %err, "subgroup stream closed before FIN acknowledgement");
+                    }
+                },
+                res = subgroups.next(), if done.is_none() && tasks.len() < MAX_CONCURRENT_SUBGROUPS => match res {
                     Ok(Some(subgroup)) => {
                         let header = data::SubgroupHeader {
                             header_type: data::StreamHeaderType::SubgroupIdExt,  // SubGroupId = Yes, Extensions = Yes, ContainsEndOfGroup = No
@@ -539,20 +592,33 @@ impl ObjectForwarder {
                         let session_id = self.publisher.session_id().clone();
 
                         tasks.push(async move {
-                            if let Err(err) = Self::serve_subgroup(header, subgroup, publisher, state, mlog, delivery_filter).await {
-                                if Subscribed::is_expected_serve_shutdown(&err) {
+                            let res = Self::serve_subgroup(header, subgroup, publisher, state, mlog, delivery_filter).await;
+                            if let Err(err) = &res {
+                                if Subscribed::is_expected_serve_shutdown(err) {
                                     tracing::debug!(session_id = %session_id, subgroup_info = ?info, error = %err, "stopped serving subgroup");
                                 } else {
                                     tracing::warn!(session_id = %session_id, subgroup_info = ?info, error = %err, "failed to serve subgroup");
                                 }
                             }
+                            res
                         });
                     },
                     Ok(None) => done = Some(Ok(())),
                     Err(err) => done = Some(Err(err)),
                 },
-                res = self.closed(), if done.is_none() => done = Some(res),
-                _ = tasks.next(), if !tasks.is_empty() => {},
+                res = tasks.next(), if !tasks.is_empty() => {
+                    if let Some(Ok(Some(mut output))) = res {
+                        if acknowledgements.len() == MAX_PENDING_SUBGROUP_ACKS {
+                            // Do not silently forget a FIN handle: it would no
+                            // longer respond to STOP or subscription cancellation.
+                            // End this subscription instead. Dropping both sets
+                            // resets all retained streams with Cancelled, trading
+                            // continued delivery for a hard resource bound.
+                            return Err(ServeError::Closed(message::PublishDoneCode::TooFarBehind as u64).into());
+                        }
+                        acknowledgements.push(async move { output.acknowledged().await });
+                    }
+                },
                 else => return Ok(done.unwrap()?),
             }
         }
@@ -565,7 +631,7 @@ impl ObjectForwarder {
         state: State<ObjectForwarderState>,
         mlog: Option<Arc<Mutex<mlog::MlogWriter>>>,
         delivery_filter: DeliveryFilter,
-    ) -> Result<(), SessionError> {
+    ) -> Result<Option<SubgroupOutput>, SessionError> {
         tracing::trace!(
             "[PUBLISHER] serve_subgroup: starting - group_id={}, subgroup_id={:?}, priority={}",
             subgroup_reader.group_id,
@@ -576,7 +642,7 @@ impl ObjectForwarder {
         let Some(first_object) =
             Self::next_allowed_object(&mut subgroup_reader, delivery_filter).await?
         else {
-            return Ok(());
+            return Ok(None);
         };
 
         // The first object can be readable while the stream is still being set
@@ -616,7 +682,12 @@ impl ObjectForwarder {
         // quinn would implicitly FIN wherever we stopped, which silently
         // truncates the in-flight object.
         match res {
-            Ok(()) => output.finish(),
+            Ok(()) => {
+                output.finish()?;
+                // Transfer ownership to the separately bounded FIN-ACK set.
+                // The writing task releases its active slot immediately.
+                Ok(Some(output))
+            }
             Err(err) => {
                 output.reset(Self::reset_code_for(&err));
                 Err(err)
@@ -1049,11 +1120,11 @@ pub(super) struct ObjectForwarderRecv {
 impl ObjectForwarderRecv {
     pub fn recv_unsubscribe(&mut self) -> Result<(), ServeError> {
         let state = self.state.lock();
-        state.closed.clone()?;
-
         if let Some(mut state) = state.into_mut() {
             state.unsubscribed = true;
-            state.closed = Err(ServeError::Cancel);
+            if state.closed.is_ok() {
+                state.closed = Err(ServeError::Cancel);
+            }
         }
 
         Ok(())
@@ -1089,6 +1160,20 @@ mod tests {
         let locked = recv.state.lock();
         assert!(locked.unsubscribed);
         assert!(matches!(locked.closed, Err(ServeError::Cancel)));
+    }
+
+    #[test]
+    fn recv_unsubscribe_is_benign_after_forwarder_error() {
+        let state = State::<ObjectForwarderState>::default();
+        let (send_state, recv_state) = state.split();
+        let mut recv = ObjectForwarderRecv { state: recv_state };
+        send_state.lock_mut().unwrap().closed = Err(ServeError::Internal("failed".to_string()));
+
+        recv.recv_unsubscribe().unwrap();
+
+        let locked = recv.state.lock();
+        assert!(locked.unsubscribed);
+        assert!(matches!(locked.closed, Err(ServeError::Internal(_))));
     }
 
     #[tokio::test]

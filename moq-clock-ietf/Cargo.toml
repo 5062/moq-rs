@@ -8,7 +8,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/englishm/moq-rs"
 license = "MIT OR Apache-2.0"
 
-version = "0.6.21"
+version = "0.6.23"
 edition = "2021"
 
 keywords = ["quic", "http3", "webtransport", "media", "live"]
@@ -28,6 +28,7 @@ tokio = { version = "1", features = ["full"] }
 
 # CLI, logging, error handling
 clap = { version = "4", features = ["derive"] }
+base64 = "0.22"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { version = "1", features = ["backtrace"] }

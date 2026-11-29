@@ -22,6 +22,11 @@ pub struct Writer {
 }
 
 impl Writer {
+    /// Wait for FIN acknowledgement, peer STOP_SENDING or session closure.
+    pub async fn closed(&mut self) -> Result<Option<u32>, SessionError> {
+        Ok(self.stream.closed().await?)
+    }
+
     pub fn new(session_id: SessionId, stream: web_transport::SendStream) -> Self {
         // WebTransport prefixes each stream, so application byte zero sits at a
         // non-zero transport offset.

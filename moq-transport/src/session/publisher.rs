@@ -8,6 +8,7 @@ use std::{
 };
 
 use futures::{stream::FuturesUnordered, StreamExt};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     coding::{KeyValuePairs, TrackNamespace, TrackNamespacePrefix},
@@ -20,10 +21,12 @@ use crate::trace;
 use crate::watch::Queue;
 
 use super::{
-    split_published_state, ObjectForwarderRecv, PendingRequest, PendingRequests, PublishNamespace,
-    PublishNamespaceRecv, Published, PublishedInfo, PublishedRecv, RequestId, RequestIdAllocation,
-    Session, SessionConfig, SessionError, SessionId, Subscribed, SubscribedNamespace,
-    SubscribedNamespaceInfo, SubscribedNamespaceRecv, TrackStatusRequested,
+    split_published_state, validate_fetch_params, FetchRequested, FetchRequestedRecv,
+    JoiningAssociation, JoiningAssociationEntry, JoiningEligibility, ObjectForwarderRecv,
+    PendingRequest, PendingRequests, PublishNamespace, PublishNamespaceRecv, Published,
+    PublishedInfo, PublishedRecv, RequestId, RequestIdAllocation, Session, SessionConfig,
+    SessionError, SessionId, Subscribed, SubscribedNamespace, SubscribedNamespaceInfo,
+    SubscribedNamespaceRecv, TrackStatusRequested,
 };
 use crate::message::RequestErrorCode;
 
@@ -67,13 +70,15 @@ impl NameRegistry {
 struct PublishedEntry {
     recv: PublishedRecv,
     forwarder: Option<ObjectForwarderRecv>,
+    joining: JoiningAssociationEntry,
 }
 
 impl PublishedEntry {
-    fn new(recv: PublishedRecv) -> Self {
+    fn new(recv: PublishedRecv, joining: JoiningAssociationEntry) -> Self {
         Self {
             recv,
             forwarder: None,
+            joining,
         }
     }
 
@@ -84,6 +89,11 @@ impl PublishedEntry {
         }
         Ok(())
     }
+}
+
+struct SubscribedEntry {
+    recv: ObjectForwarderRecv,
+    joining: JoiningAssociationEntry,
 }
 
 // TODO remove Clone.
@@ -102,7 +112,7 @@ pub struct Publisher {
     published_names: Arc<Mutex<NameRegistry>>,
 
     /// Active inbound SUBSCRIBE requests, keyed by request id.
-    subscribeds: Arc<Mutex<HashMap<u64, ObjectForwarderRecv>>>,
+    subscribeds: Arc<Mutex<HashMap<u64, SubscribedEntry>>>,
 
     /// Active inbound SUBSCRIBEs keyed by Full Track Name.
     subscribed_names: Arc<Mutex<NameRegistry>>,
@@ -112,6 +122,12 @@ pub struct Publisher {
 
     /// TRACK_STATUS requests for namespaces that have no matching PUBLISH_NAMESPACE.
     unknown_track_status_requested: Queue<TrackStatusRequested>,
+
+    /// FETCH requests waiting for application routing.
+    unknown_fetch_requested: Queue<FetchRequested>,
+
+    /// Active inbound FETCH requests, keyed by request ID.
+    fetches: Arc<Mutex<HashMap<u64, FetchRequestedRecv>>>,
 
     /// Active inbound SUBSCRIBE_NAMESPACE prefixes, keyed by Request ID.
     subscribed_namespace_prefixes: Arc<Mutex<HashMap<u64, TrackNamespacePrefix>>>,
@@ -141,6 +157,8 @@ pub struct Publisher {
 
     /// Object instrumentation handle, shared with the session's subscriber half.
     trace: trace::Handle,
+
+    session_lifetime: CancellationToken,
 }
 
 impl Publisher {
@@ -151,7 +169,7 @@ impl Publisher {
         request_id: RequestId,
         pending_requests: PendingRequests,
         session_id: SessionId,
-        trace: trace::Handle,
+        session_lifetime: CancellationToken,
     ) -> Self {
         Self {
             webtransport,
@@ -162,6 +180,8 @@ impl Publisher {
             subscribed_names: Default::default(),
             unknown_subscribed: Default::default(),
             unknown_track_status_requested: Default::default(),
+            unknown_fetch_requested: Default::default(),
+            fetches: Default::default(),
             subscribed_namespace_prefixes: Default::default(),
             unknown_subscribed_namespace: Default::default(),
             outgoing,
@@ -169,8 +189,14 @@ impl Publisher {
             pending_requests,
             mlog,
             session_id,
-            trace,
+            trace: trace::Handle::disabled(),
+            session_lifetime,
         }
+    }
+
+    pub(super) fn with_trace(mut self, trace: trace::Handle) -> Self {
+        self.trace = trace;
+        self
     }
 
     /// Correlation id of the session this publisher belongs to.
@@ -254,6 +280,36 @@ impl Publisher {
         // TODO(itzmanish): When SessionId becomes mandatory in the next breaking API, make
         // `connect` accept it and remove `connect_with_session_id`.
         Self::connect_with_session_id(session, SessionId::generate(), transport).await
+    }
+
+    /// Connect while presenting authorization tokens in CLIENT_SETUP.
+    pub async fn connect_with_tokens(
+        session: web_transport::Session,
+        transport: super::Transport,
+        tokens: Vec<crate::setup::AuthorizationToken>,
+    ) -> Result<(Session, Publisher), SessionError> {
+        let (session, publisher, _) =
+            Session::connect_with_tokens(session, None, transport, tokens).await?;
+        Ok((session, publisher))
+    }
+
+    /// Connect with a peer-observed correlation ID while presenting authorization tokens.
+    pub async fn connect_with_session_id_and_tokens(
+        session: web_transport::Session,
+        session_id: SessionId,
+        transport: super::Transport,
+        tokens: Vec<crate::setup::AuthorizationToken>,
+    ) -> Result<(Session, Publisher), SessionError> {
+        let (session, publisher, _) = Session::connect_with_config_and_session_id_and_tokens(
+            session,
+            session_id,
+            None,
+            transport,
+            SessionConfig::default(),
+            tokens,
+        )
+        .await?;
+        Ok((session, publisher))
     }
 
     /// Create a configured publisher session using a generated local correlation ID.
@@ -473,7 +529,14 @@ impl Publisher {
             Ok(mut publisheds) => {
                 publisheds.insert(
                     request_id,
-                    PublishedEntry::new(PublishedRecv::new(recv_state)),
+                    PublishedEntry::new(
+                        PublishedRecv::new(recv_state),
+                        JoiningAssociationEntry::pending_publisher(
+                            full_name.namespace.clone(),
+                            full_name.name.clone(),
+                            largest_location,
+                        ),
+                    ),
                 );
             }
             Err(_) => {
@@ -558,6 +621,11 @@ impl Publisher {
         self.unknown_track_status_requested.pop().await
     }
 
+    /// Returns the next FETCH waiting for application routing.
+    pub async fn fetch_requested(&mut self) -> Option<FetchRequested> {
+        self.unknown_fetch_requested.pop().await
+    }
+
     pub async fn subscribed_namespace(&mut self) -> Option<SubscribedNamespace> {
         self.unknown_subscribed_namespace.pop().await
     }
@@ -609,19 +677,8 @@ impl Publisher {
             // Draft-16: REQUEST_ERROR rejects PUBLISH_NAMESPACE or PUBLISH.
             message::Subscriber::RequestError(msg) => self.recv_request_error(msg)?,
             message::Subscriber::Unsubscribe(msg) => self.recv_unsubscribe(msg)?,
-            // FETCH not yet implemented — send REQUEST_ERROR NOT_SUPPORTED (§4).
-            message::Subscriber::Fetch(msg) => {
-                self.send_not_supported(msg.id, "fetch");
-            }
-            // FETCH_CANCEL references an existing request; log and ignore.
-            message::Subscriber::FetchCancel(msg) => {
-                tracing::debug!(
-                    target: "moq_transport::control",
-                    session_id = %self.session_id,
-                    request_id = msg.id,
-                    "received FETCH_CANCEL for unsupported FETCH — ignoring"
-                );
-            }
+            message::Subscriber::Fetch(msg) => self.recv_fetch(msg)?,
+            message::Subscriber::FetchCancel(msg) => self.recv_fetch_cancel(msg)?,
             message::Subscriber::TrackStatus(msg) => self.recv_track_status(msg)?,
             // Draft-16 §3.3/§9.25: SUBSCRIBE_NAMESPACE begins a dedicated bidi stream.
             message::Subscriber::SubscribeNamespace(msg) => {
@@ -639,26 +696,107 @@ impl Publisher {
         Ok(())
     }
 
-    /// Send REQUEST_ERROR NOT_SUPPORTED for an incoming request we do not implement.
-    ///
-    /// Draft-16 §4: limited endpoints SHOULD respond with NOT_SUPPORTED rather
-    /// than ignoring unsupported request types.
-    fn send_not_supported(&mut self, request_id: u64, request_kind: &str) {
-        tracing::debug!(
-            target: "moq_transport::control",
-            session_id = %self.session_id,
-            request_id,
-            "sending REQUEST_ERROR NOT_SUPPORTED for unimplemented request"
+    fn recv_fetch(&mut self, msg: message::Fetch) -> Result<(), SessionError> {
+        let id = msg.id;
+        validate_fetch_params(&msg.params)?;
+        let joining = match msg.fetch_type {
+            message::FetchType::Standalone => {
+                let standalone = msg
+                    .standalone_fetch
+                    .as_ref()
+                    .ok_or(SessionError::Internal)?;
+                if standalone.start_location != standalone.end_location
+                    && standalone.start_location > super::inclusive_end(standalone.end_location)
+                {
+                    self.send_request_error(
+                        "fetch",
+                        message::RequestError::new(
+                            msg.id,
+                            RequestErrorCode::InvalidRange,
+                            0,
+                            "fetch start is after end",
+                        ),
+                    );
+                    return Ok(());
+                }
+                None
+            }
+            message::FetchType::RelativeJoining | message::FetchType::AbsoluteJoining => {
+                let joining_request_id = msg
+                    .joining_fetch
+                    .as_ref()
+                    .ok_or(SessionError::Internal)?
+                    .joining_request_id;
+                let Some(association) = self.joining_association(joining_request_id)? else {
+                    self.send_request_error(
+                        "joining fetch",
+                        message::RequestError::new(
+                            msg.id,
+                            RequestErrorCode::InvalidJoiningRequestId,
+                            0,
+                            "invalid joining request ID",
+                        ),
+                    );
+                    return Ok(());
+                };
+                match association.eligibility()? {
+                    JoiningEligibility::Pending | JoiningEligibility::Established => {
+                        Some(association)
+                    }
+                    JoiningEligibility::InvalidRequestId => {
+                        self.send_request_error(
+                            "joining fetch",
+                            message::RequestError::new(
+                                msg.id,
+                                RequestErrorCode::InvalidJoiningRequestId,
+                                0,
+                                "invalid joining request ID",
+                            ),
+                        );
+                        return Ok(());
+                    }
+                    JoiningEligibility::WrongFilter => {
+                        return Err(SessionError::ProtocolViolation(
+                            "Joining FETCH requires a Largest Object subscription filter"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+        };
+
+        let (request, recv) = FetchRequested::new(
+            Some(self.webtransport.clone()),
+            self.session_id.clone(),
+            self.outgoing.clone(),
+            self.fetches.clone(),
+            msg,
+            joining,
+            self.session_lifetime.clone(),
         );
-        self.send_request_error(
-            request_kind,
-            message::RequestError {
-                id: request_id,
-                error_code: RequestErrorCode::NotSupported as u64,
-                retry_interval: 0,
-                reason: crate::coding::ReasonPhrase("not supported".to_string()),
-            },
-        );
+        self.fetches
+            .lock()
+            .map_err(|_| SessionError::Internal)?
+            .insert(id, recv);
+        if let Err(request) = self.unknown_fetch_requested.push(request) {
+            request
+                .reject(RequestErrorCode::InternalError, "fetch queue closed")
+                .map_err(SessionError::Serve)?;
+        }
+
+        Ok(())
+    }
+
+    fn recv_fetch_cancel(&mut self, msg: message::FetchCancel) -> Result<(), SessionError> {
+        if let Some(mut recv) = self
+            .fetches
+            .lock()
+            .map_err(|_| SessionError::Internal)?
+            .remove(&msg.id)
+        {
+            recv.cancel()?;
+        }
+        Ok(())
     }
 
     /// Handle REQUEST_OK from subscriber (draft-16 §9.7).
@@ -679,12 +817,16 @@ impl Publisher {
 
     /// Handle PUBLISH_OK from subscriber — acceptance of our PUBLISH (draft-16 §9.14).
     pub(super) fn recv_publish_ok(&mut self, msg: message::PublishOk) -> Result<(), SessionError> {
+        let filter = msg.params.subscription_filter()?;
         if let Some(published) = self
             .publisheds
             .lock()
             .map_err(|_| SessionError::Internal)?
             .get_mut(&msg.id)
         {
+            published
+                .joining
+                .establish_publisher(filter.map(|filter| filter.filter_type))?;
             published.recv.recv_ok(&msg)?;
         } else {
             tracing::debug!(
@@ -736,7 +878,9 @@ impl Publisher {
                     published.recv.recv_error(err)?;
                 }
             }
-            PendingRequest::Subscribe => return Err(SessionError::Internal),
+            PendingRequest::Subscribe | PendingRequest::Fetch => {
+                return Err(SessionError::Internal)
+            }
         }
 
         Ok(())
@@ -827,9 +971,9 @@ impl Publisher {
                 return Ok(());
             }
 
-            let (send, recv) = Subscribed::new(self.clone(), msg, self.mlog.clone())?;
+            let (send, recv, joining) = Subscribed::new(self.clone(), msg, self.mlog.clone())?;
             subscribed_names.insert(full_name, send.info.id);
-            subscribeds.insert(send.info.id, recv);
+            subscribeds.insert(send.info.id, SubscribedEntry { recv, joining });
 
             send
         };
@@ -927,8 +1071,11 @@ impl Publisher {
     }
 
     fn recv_unsubscribe(&mut self, msg: message::Unsubscribe) -> Result<(), SessionError> {
-        if let Some(mut subscribed) = self.remove_subscribe(msg.id)? {
-            subscribed.recv_unsubscribe()?;
+        if let Some(mut subscribed) = self.take_subscribe(msg.id)? {
+            let unsubscribe = subscribed.recv.recv_unsubscribe();
+            let terminate = subscribed.joining.terminate();
+            unsubscribe?;
+            terminate?;
             return Ok(());
         }
 
@@ -996,6 +1143,11 @@ impl Publisher {
         }
     }
 
+    pub(super) fn complete_subscribe(&mut self, id: u64) -> Result<(), SessionError> {
+        let _ = self.remove_subscribe(id)?;
+        Ok(())
+    }
+
     pub(super) fn register_published_subscription(
         &mut self,
         id: u64,
@@ -1011,6 +1163,15 @@ impl Publisher {
     }
 
     fn remove_subscribe(&mut self, id: u64) -> Result<Option<ObjectForwarderRecv>, SessionError> {
+        let subscribed = self.take_subscribe(id)?;
+        if let Some(subscribed) = &subscribed {
+            subscribed.joining.terminate()?;
+        }
+
+        Ok(subscribed.map(|subscribed| subscribed.recv))
+    }
+
+    fn take_subscribe(&mut self, id: u64) -> Result<Option<SubscribedEntry>, SessionError> {
         let mut subscribeds = self
             .subscribeds
             .lock()
@@ -1061,18 +1222,29 @@ impl Publisher {
 
     fn remove_published(&mut self, id: u64) -> Result<Option<PublishedEntry>, SessionError> {
         let _ = self.pending_requests.remove(id);
-        let mut published_names = self
-            .published_names
-            .lock()
-            .map_err(|_| SessionError::Internal)?;
-        let mut publisheds = self.publisheds.lock().map_err(|_| SessionError::Internal)?;
+        remove_published_from_maps(&self.published_names, &self.publisheds, id)
+    }
 
-        let published = publisheds.remove(&id);
-        if published.is_some() {
-            published_names.remove_id(id);
+    fn joining_association(
+        &self,
+        request_id: u64,
+    ) -> Result<Option<JoiningAssociation>, SessionError> {
+        if let Some(association) = self
+            .subscribeds
+            .lock()
+            .map_err(|_| SessionError::Internal)?
+            .get(&request_id)
+            .map(|entry| entry.joining.association())
+        {
+            return Ok(Some(association));
         }
 
-        Ok(published)
+        Ok(self
+            .publisheds
+            .lock()
+            .map_err(|_| SessionError::Internal)?
+            .get(&request_id)
+            .map(|entry| entry.joining.association()))
     }
 
     pub(super) async fn open_uni(&mut self) -> Result<web_transport::SendStream, SessionError> {
@@ -1082,6 +1254,26 @@ impl Publisher {
     pub(super) async fn send_datagram(&mut self, data: bytes::Bytes) -> Result<(), SessionError> {
         Ok(self.webtransport.send_datagram(data).await?)
     }
+}
+
+fn remove_published_from_maps(
+    published_names: &Arc<Mutex<NameRegistry>>,
+    publisheds: &Arc<Mutex<HashMap<u64, PublishedEntry>>>,
+    id: u64,
+) -> Result<Option<PublishedEntry>, SessionError> {
+    let published = {
+        let mut published_names = published_names.lock().map_err(|_| SessionError::Internal)?;
+        let mut publisheds = publisheds.lock().map_err(|_| SessionError::Internal)?;
+        let published = publisheds.remove(&id);
+        published_names.remove_id(id);
+        published
+    };
+
+    if let Some(published) = &published {
+        published.joining.terminate()?;
+    }
+
+    Ok(published)
 }
 
 #[cfg(test)]
@@ -1094,13 +1286,45 @@ mod tests {
         serve::FullTrackName,
     };
 
-    use super::{NameRegistry, Publisher};
+    use super::{
+        remove_published_from_maps, validate_fetch_params, NameRegistry, PublishedEntry, Publisher,
+    };
 
     fn full_track_name(namespace: &str, name: &str) -> FullTrackName {
         FullTrackName {
             namespace: TrackNamespace::from_utf8_path(namespace),
             name: TrackName::from(name),
         }
+    }
+
+    #[test]
+    fn fetch_parameters_reject_invalid_known_values() {
+        let mut priority = crate::coding::KeyValuePairs::default();
+        priority.set_intvalue(crate::message::parameter_type::SUBSCRIBER_PRIORITY, 256);
+        assert!(validate_fetch_params(&priority).is_err());
+
+        let mut order = crate::coding::KeyValuePairs::default();
+        order.set_intvalue(crate::message::parameter_type::GROUP_ORDER, 0);
+        assert!(validate_fetch_params(&order).is_err());
+
+        let mut unknown = crate::coding::KeyValuePairs::default();
+        unknown.set_intvalue(0x40, 1);
+        assert!(validate_fetch_params(&unknown).is_err());
+    }
+
+    #[test]
+    fn fetch_parameters_ignore_known_inapplicable_values() {
+        use crate::message::parameter_type;
+
+        let mut params = crate::coding::KeyValuePairs::default();
+        params.set_intvalue(parameter_type::DELIVERY_TIMEOUT, 1);
+        params.set_intvalue(parameter_type::EXPIRES, 1);
+        params.set_bytesvalue(parameter_type::LARGEST_OBJECT, Vec::new());
+        params.set_intvalue(parameter_type::FORWARD, 2);
+        params.set_bytesvalue(parameter_type::SUBSCRIPTION_FILTER, Vec::new());
+        params.set_intvalue(parameter_type::NEW_GROUP_REQUEST, 1);
+
+        assert!(validate_fetch_params(&params).is_ok());
     }
 
     #[test]
@@ -1133,6 +1357,48 @@ mod tests {
         assert_eq!(names.by_name.get(&track), Some(&6));
         assert_eq!(names.by_id.get(&6), Some(&track));
         assert!(!names.by_id.contains_key(&8));
+    }
+
+    #[test]
+    fn published_name_is_removed_when_joining_termination_fails() {
+        let id = 7;
+        let name = full_track_name("test", "video");
+        let (_, recv_state) = super::split_published_state(true);
+        let joining = super::JoiningAssociationEntry::pending_publisher(
+            name.namespace.clone(),
+            name.name.clone(),
+            None,
+        );
+        joining.poison_state();
+        let published = PublishedEntry::new(super::PublishedRecv::new(recv_state), joining);
+        let names = Arc::new(Mutex::new(NameRegistry::default()));
+        names.lock().unwrap().insert(name.clone(), id);
+        let publisheds = Arc::new(Mutex::new(HashMap::from([(id, published)])));
+
+        assert!(matches!(
+            remove_published_from_maps(&names, &publisheds, id),
+            Err(super::SessionError::Internal)
+        ));
+        assert!(publisheds.lock().unwrap().is_empty());
+        let names = names.lock().unwrap();
+        assert!(!names.contains_name(&name));
+        assert!(!names.by_id.contains_key(&id));
+    }
+
+    #[test]
+    fn published_name_is_removed_when_entry_is_already_absent() {
+        let id = 7;
+        let name = full_track_name("test", "video");
+        let names = Arc::new(Mutex::new(NameRegistry::default()));
+        names.lock().unwrap().insert(name.clone(), id);
+        let publisheds = Arc::new(Mutex::new(HashMap::new()));
+
+        assert!(remove_published_from_maps(&names, &publisheds, id)
+            .unwrap()
+            .is_none());
+        let names = names.lock().unwrap();
+        assert!(!names.contains_name(&name));
+        assert!(!names.by_id.contains_key(&id));
     }
 
     #[test]
